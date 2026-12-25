@@ -1,5 +1,6 @@
 use crate::ai::hardware::{detect_hardware, HardwareInfo, PerfProfile};
 use crate::ai::visual_embed::compute_visual_embedding;
+use crate::backup::is_target_due;
 use crate::media::video::parse_iso6709_gps;
 use crate::search::fulltext::{FullTextDocument, FullTextIndex};
 use crate::search::geo::OfflineGeocoder;
@@ -7,7 +8,7 @@ use crate::search::query_parser::parse_query;
 use crate::search::vector::VectorIndex;
 use crate::state::{is_loopback_host, is_usable_lan_v4};
 use std::net::Ipv4Addr;
-use crate::storage::db::{Database, NewPhotoInput};
+use crate::storage::db::{BackupTargetInput, Database, NewPhotoInput};
 use crate::storage::pack::PackStore;
 use image::{DynamicImage, Rgb, RgbImage};
 use roaring::RoaringBitmap;
@@ -290,6 +291,48 @@ fn test_hardware_detection_and_perf_profile_bounds() {
     assert!(!is_usable_lan_v4(Ipv4Addr::new(198, 18, 0, 0)));
     assert!(!is_usable_lan_v4(Ipv4Addr::new(169, 254, 1, 2)));
     assert!(!is_usable_lan_v4(Ipv4Addr::new(127, 0, 0, 1)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_backup_vacuum_into_targets_and_scheduler() {
+    let dir = temp_test_dir("bk");
+    let db = Database::open(&dir.join("library.db")).unwrap();
+
+    let target = db
+        .create_backup_target(&BackupTargetInput {
+            name: "Local NAS".into(),
+            kind: "local".into(),
+            remote_path: dir.join("remote").to_string_lossy().to_string(),
+            ftp_host: None,
+            ftp_port: None,
+            ftp_user: None,
+            ftp_pass: None,
+            include_indexes: true,
+            schedule_enabled: true,
+            schedule_interval_hours: 24,
+            schedule_hour: 3,
+            retention_count: 7,
+        })
+        .unwrap();
+    assert_eq!(target.kind, "local");
+    assert!(target.include_indexes);
+    assert!(target.schedule_enabled);
+
+    // Online WAL-safe VACUUM INTO snapshot
+    let snap_db = dir.join("snap.db");
+    db.vacuum_into_file(&snap_db).unwrap();
+    assert!(snap_db.exists());
+    assert!(std::fs::metadata(&snap_db).unwrap().len() > 4096);
+
+    // Scheduler due logic
+    let now_ms = 1_766_650_000_000i64;
+    assert!(is_target_due(&target, now_ms, 3));
+    assert!(!is_target_due(&target, now_ms, 14));
+    let mut recent = target.clone();
+    recent.last_backup_at = Some(now_ms - 1_000_000);
+    assert!(!is_target_due(&recent, now_ms, 3));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

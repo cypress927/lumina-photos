@@ -1,4 +1,5 @@
 import { api, escapeHtml, formatBytes, toast } from './api.js';
+import { renderBackupView, updateBackupProgressLive } from './backup_view.js';
 import { Lightbox } from './lightbox.js';
 import { TimelineView } from './timeline.js';
 import { UploadManager } from './uploader.js';
@@ -239,6 +240,13 @@ class LuminaApp {
       case 'system':
         this.timeline.destroy();
         await renderSystemView(this.viewport, () => this.refreshSidebarStats());
+        break;
+      case 'backup':
+        this.timeline.destroy();
+        await renderBackupView(this.viewport, {
+          openModal: (title, html, onConfirm) => this.openModal(title, html, onConfirm),
+          onRefreshGlobal: () => this.refreshSidebarStats(),
+        });
         break;
     }
   }
@@ -691,6 +699,17 @@ class LuminaApp {
     });
     es.addEventListener('photo_added', () => {
       this.refreshSidebarStats();
+    });
+    es.addEventListener('backup', (e) => {
+      try {
+        const prog = JSON.parse(e.data);
+        updateBackupProgressLive(prog, () => {
+          this.refreshSidebarStats();
+          if (this.currentView === 'backup') {
+            this.navigate('backup');
+          }
+        });
+      } catch {}
     });
   }
 }

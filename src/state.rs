@@ -1,6 +1,7 @@
 use crate::ai::autotune;
 use crate::ai::hardware::{detect_hardware, HardwareInfo, PerfProfile};
 use crate::ai::runtime::AiManager;
+use crate::backup::BackupController;
 use crate::config::AppConfig;
 use crate::pipeline::worker::PipelineController;
 use crate::search::fulltext::FullTextIndex;
@@ -41,6 +42,7 @@ pub struct AppState {
     pub geocoder: Arc<OfflineGeocoder>,
     pub ai: Arc<AiManager>,
     pub pipeline: Arc<PipelineController>,
+    pub backup: Arc<BackupController>,
     pub events: broadcast::Sender<LiveEvent>,
 }
 
@@ -123,6 +125,7 @@ impl AppState {
         };
         let (rebind_tx, _) = watch::channel(0u64);
         let (events, _) = broadcast::channel(256);
+        let backup = Arc::new(BackupController::new());
 
         let state = Arc::new(Self {
             cfg,
@@ -143,6 +146,7 @@ impl AppState {
             geocoder,
             ai,
             pipeline,
+            backup,
             events,
         });
 

@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod organize;
 pub mod photos;
 pub mod search;
@@ -81,6 +82,24 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/system/perf/reset", post(system::reset_perf))
         .route("/system/autotune", post(system::run_autotune_api))
         .route("/system/network", post(system::update_network))
+        // Backup & Restore (Local/SMB & FTP Incremental)
+        .route("/backup/overview", get(backup::get_overview))
+        .route("/backup/test", post(backup::test_inline_target))
+        .route("/backup/cancel", post(backup::cancel_active))
+        .route("/backup/targets", post(backup::create_target))
+        .route(
+            "/backup/targets/{id}",
+            put(backup::update_target).delete(backup::delete_target),
+        )
+        .route("/backup/targets/{id}/test", post(backup::test_saved_target))
+        .route("/backup/targets/{id}/run", post(backup::trigger_backup))
+        .route("/backup/targets/{id}/snapshots", get(backup::list_snapshots))
+        .route(
+            "/backup/targets/{id}/snapshots/{snapshot_id}/diff",
+            get(backup::diff_snapshot),
+        )
+        .route("/backup/targets/{id}/restore", post(backup::trigger_restore))
+        .route("/backup/targets/{id}/prune", post(backup::prune_snapshots))
         .route("/events", get(system::sse_events));
 
     Router::new()

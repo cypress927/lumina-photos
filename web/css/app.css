@@ -307,6 +307,22 @@ button, input, select { font-family: inherit; color: inherit; }
 }
 .lan-url-item code { font-family: Consolas, monospace; font-size: 13px; color: var(--accent); user-select: all; }
 
+/* Backup & Restore View */
+.bk-live-banner { border-color: var(--accent); background: var(--accent-soft); }
+.bk-prog-bar { height: 6px; border-radius: 99px; background: rgba(0,0,0,0.28); overflow: hidden; margin: 10px 0 8px; }
+.bk-prog-bar > div { height: 100%; background: var(--accent); transition: width 0.25s; }
+.bk-target-list { display: flex; flex-direction: column; gap: 12px; }
+.bk-target-card {
+  padding: 14px; border-radius: 10px; background: var(--bg);
+  border: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px;
+}
+.bk-target-card.active { border-color: var(--accent); }
+.bk-target-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.bk-target-path code { font-family: Consolas, monospace; font-size: 12.5px; color: var(--accent); word-break: break-all; }
+.bk-target-meta { display: flex; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--text-muted); }
+.bk-target-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 4px; padding-top: 10px; border-top: 1px solid var(--border); }
+.bk-inline-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-muted); cursor: pointer; }
+
 .hw-strip {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px;
   padding: 12px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border);
@@ -459,7 +475,7 @@ button, input, select { font-family: inherit; color: inherit; }
 
 /* Modal & Toast */
 .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.65); z-index: 180; display: grid; place-items: center; padding: 20px; }
-.modal-dialog { width: 420px; max-width: 100%; background: var(--bg-panel); border: 1px solid var(--border-strong); border-radius: 14px; padding: 20px; box-shadow: var(--shadow); }
+.modal-dialog { width: 460px; max-width: 100%; max-height: 88dvh; overflow-y: auto; background: var(--bg-panel); border: 1px solid var(--border-strong); border-radius: 14px; padding: 20px; box-shadow: var(--shadow); }
 .modal-dialog h3 { margin-bottom: 14px; font-size: 16px; }
 .modal-field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; font-size: 12.5px; color: var(--text-muted); }
 .modal-field input, .modal-field select { height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--bg); color: var(--text); }

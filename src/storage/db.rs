@@ -192,6 +192,81 @@ pub struct UploadSessionRecord {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupTargetRecord {
+    pub id: i64,
+    pub name: String,
+    /// "local" | "ftp"
+    pub kind: String,
+    /// Local/SMB directory path or FTP remote base path
+    pub remote_path: String,
+    pub ftp_host: Option<String>,
+    pub ftp_port: i32,
+    pub ftp_user: Option<String>,
+    #[serde(skip_serializing)]
+    pub ftp_pass: Option<String>,
+    pub has_password: bool,
+    pub include_indexes: bool,
+    pub schedule_enabled: bool,
+    pub schedule_interval_hours: i64,
+    /// Preferred local hour (0..23) for daily/weekly schedules; -1 = pure interval
+    pub schedule_hour: i32,
+    /// Keep latest N snapshots (0 = keep all)
+    pub retention_count: i32,
+    pub last_backup_at: Option<i64>,
+    pub last_status: Option<String>,
+    pub last_snapshot_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupTargetInput {
+    pub name: String,
+    pub kind: String,
+    pub remote_path: String,
+    pub ftp_host: Option<String>,
+    pub ftp_port: Option<i32>,
+    pub ftp_user: Option<String>,
+    pub ftp_pass: Option<String>,
+    pub include_indexes: bool,
+    pub schedule_enabled: bool,
+    pub schedule_interval_hours: i64,
+    pub schedule_hour: i32,
+    pub retention_count: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupRunRecord {
+    pub id: i64,
+    pub target_id: i64,
+    pub target_name: String,
+    /// "backup" | "restore" | "prune"
+    pub kind: String,
+    pub snapshot_id: Option<String>,
+    /// "success" | "failed" | "cancelled"
+    pub status: String,
+    pub include_indexes: bool,
+    pub total_files: i64,
+    pub transferred_files: i64,
+    pub transferred_bytes: i64,
+    pub skipped_files: i64,
+    pub message: Option<String>,
+    pub started_at: i64,
+    pub finished_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupPhotoRow {
+    pub id: i64,
+    pub blake3: String,
+    pub orig_path: String,
+    pub filename: String,
+    pub file_size: i64,
+    pub media_type: String,
+    pub taken_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LibraryStats {
     pub total_photos: i64,
@@ -474,6 +549,54 @@ impl Database {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS backup_targets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                remote_path TEXT NOT NULL,
+                ftp_host TEXT,
+                ftp_port INTEGER NOT NULL DEFAULT 21,
+                ftp_user TEXT,
+                ftp_pass TEXT,
+                include_indexes INTEGER NOT NULL DEFAULT 0,
+                schedule_enabled INTEGER NOT NULL DEFAULT 0,
+                schedule_interval_hours INTEGER NOT NULL DEFAULT 24,
+                schedule_hour INTEGER NOT NULL DEFAULT 3,
+                retention_count INTEGER NOT NULL DEFAULT 0,
+                last_backup_at INTEGER,
+                last_status TEXT,
+                last_snapshot_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS backup_synced_objects (
+                target_id INTEGER NOT NULL REFERENCES backup_targets(id) ON DELETE CASCADE,
+                blake3 TEXT NOT NULL,
+                remote_rel_path TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                synced_at INTEGER NOT NULL,
+                PRIMARY KEY (target_id, blake3)
+            );
+
+            CREATE TABLE IF NOT EXISTS backup_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_id INTEGER NOT NULL REFERENCES backup_targets(id) ON DELETE CASCADE,
+                target_name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                snapshot_id TEXT,
+                status TEXT NOT NULL,
+                include_indexes INTEGER NOT NULL DEFAULT 0,
+                total_files INTEGER NOT NULL DEFAULT 0,
+                transferred_files INTEGER NOT NULL DEFAULT 0,
+                transferred_bytes INTEGER NOT NULL DEFAULT 0,
+                skipped_files INTEGER NOT NULL DEFAULT 0,
+                message TEXT,
+                started_at INTEGER NOT NULL,
+                finished_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_backup_runs_time ON backup_runs (started_at DESC);
             "#,
         )?;
         Ok(())
@@ -2060,5 +2183,359 @@ impl Database {
             }
         }
         Ok(out)
+    }
+
+    // ---- Backup & Restore Persistence ----
+
+    /// Export a 100% transaction-consistent online hot copy of SQLite DB (safe under WAL mode!).
+    pub fn vacuum_into_file(&self, dest: &Path) -> Result<()> {
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+        }
+        let dest_str = dest.to_string_lossy().to_string();
+        let conn = self.writer.lock();
+        conn.execute("VACUUM INTO ?1", params![dest_str])
+            .with_context(|| format!("SQLite VACUUM INTO failed for {}", dest.display()))?;
+        Ok(())
+    }
+
+    pub fn list_all_active_photos_for_backup(&self) -> Result<Vec<BackupPhotoRow>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, blake3, orig_path, filename, file_size, media_type, taken_at
+             FROM photos WHERE is_deleted = 0 ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(BackupPhotoRow {
+                    id: r.get(0)?,
+                    blake3: r.get(1)?,
+                    orig_path: r.get(2)?,
+                    filename: r.get(3)?,
+                    file_size: r.get(4)?,
+                    media_type: r.get(5)?,
+                    taken_at: r.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    fn map_backup_target(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackupTargetRecord> {
+        let pass: Option<String> = r.get(7)?;
+        let has_password = pass.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+        Ok(BackupTargetRecord {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            kind: r.get(2)?,
+            remote_path: r.get(3)?,
+            ftp_host: r.get(4)?,
+            ftp_port: r.get(5)?,
+            ftp_user: r.get(6)?,
+            ftp_pass: pass,
+            has_password,
+            include_indexes: r.get::<_, i64>(8)? != 0,
+            schedule_enabled: r.get::<_, i64>(9)? != 0,
+            schedule_interval_hours: r.get(10)?,
+            schedule_hour: r.get(11)?,
+            retention_count: r.get(12)?,
+            last_backup_at: r.get(13)?,
+            last_status: r.get(14)?,
+            last_snapshot_id: r.get(15)?,
+            created_at: r.get(16)?,
+            updated_at: r.get(17)?,
+        })
+    }
+
+    pub fn list_backup_targets(&self) -> Result<Vec<BackupTargetRecord>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, remote_path, ftp_host, ftp_port, ftp_user, ftp_pass,
+                    include_indexes, schedule_enabled, schedule_interval_hours, schedule_hour,
+                    retention_count, last_backup_at, last_status, last_snapshot_id, created_at, updated_at
+             FROM backup_targets ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], Self::map_backup_target)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_backup_target(&self, id: i64) -> Result<Option<BackupTargetRecord>> {
+        let conn = self.read_conn();
+        Ok(conn
+            .query_row(
+                "SELECT id, name, kind, remote_path, ftp_host, ftp_port, ftp_user, ftp_pass,
+                        include_indexes, schedule_enabled, schedule_interval_hours, schedule_hour,
+                        retention_count, last_backup_at, last_status, last_snapshot_id, created_at, updated_at
+                 FROM backup_targets WHERE id = ?1",
+                params![id],
+                Self::map_backup_target,
+            )
+            .optional()?)
+    }
+
+    pub fn create_backup_target(&self, inp: &BackupTargetInput) -> Result<BackupTargetRecord> {
+        let now = Utc::now().timestamp_millis();
+        let kind = if inp.kind.eq_ignore_ascii_case("ftp") {
+            "ftp"
+        } else {
+            "local"
+        };
+        let ftp_port = inp.ftp_port.unwrap_or(21).clamp(1, 65535);
+        let interval = inp.schedule_interval_hours.clamp(1, 720);
+        let hour = inp.schedule_hour.clamp(-1, 23);
+        let retention = inp.retention_count.clamp(0, 365);
+
+        let id = {
+            let conn = self.writer.lock();
+            conn.execute(
+                "INSERT INTO backup_targets (
+                    name, kind, remote_path, ftp_host, ftp_port, ftp_user, ftp_pass,
+                    include_indexes, schedule_enabled, schedule_interval_hours, schedule_hour,
+                    retention_count, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    inp.name.trim(),
+                    kind,
+                    inp.remote_path.trim(),
+                    inp.ftp_host.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    ftp_port,
+                    inp.ftp_user.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    inp.ftp_pass.as_deref().filter(|s| !s.is_empty()),
+                    inp.include_indexes as i64,
+                    inp.schedule_enabled as i64,
+                    interval,
+                    hour,
+                    retention,
+                    now,
+                    now,
+                ],
+            )?;
+            conn.last_insert_rowid()
+        };
+        self.get_backup_target(id)?
+            .ok_or_else(|| anyhow::anyhow!("Failed to load created backup target"))
+    }
+
+    pub fn update_backup_target(&self, id: i64, inp: &BackupTargetInput) -> Result<Option<BackupTargetRecord>> {
+        let Some(existing) = self.get_backup_target(id)? else {
+            return Ok(None);
+        };
+        let now = Utc::now().timestamp_millis();
+        let kind = if inp.kind.eq_ignore_ascii_case("ftp") {
+            "ftp"
+        } else {
+            "local"
+        };
+        let ftp_port = inp.ftp_port.unwrap_or(21).clamp(1, 65535);
+        let interval = inp.schedule_interval_hours.clamp(1, 720);
+        let hour = inp.schedule_hour.clamp(-1, 23);
+        let retention = inp.retention_count.clamp(0, 365);
+        // Keep existing password if caller omits or passes empty string during edit
+        let final_pass = match inp.ftp_pass.as_deref() {
+            Some(p) if !p.is_empty() => Some(p.to_string()),
+            _ => existing.ftp_pass,
+        };
+        let path_changed = existing.kind != kind
+            || existing.remote_path != inp.remote_path.trim()
+            || existing.ftp_host != inp.ftp_host.as_deref().map(|s| s.trim().to_string());
+
+        {
+            let conn = self.writer.lock();
+            conn.execute(
+                "UPDATE backup_targets SET
+                    name = ?1, kind = ?2, remote_path = ?3, ftp_host = ?4, ftp_port = ?5,
+                    ftp_user = ?6, ftp_pass = ?7, include_indexes = ?8, schedule_enabled = ?9,
+                    schedule_interval_hours = ?10, schedule_hour = ?11, retention_count = ?12,
+                    updated_at = ?13
+                 WHERE id = ?14",
+                params![
+                    inp.name.trim(),
+                    kind,
+                    inp.remote_path.trim(),
+                    inp.ftp_host.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    ftp_port,
+                    inp.ftp_user.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    final_pass.as_deref(),
+                    inp.include_indexes as i64,
+                    inp.schedule_enabled as i64,
+                    interval,
+                    hour,
+                    retention,
+                    now,
+                    id,
+                ],
+            )?;
+            // If destination endpoint changed, clear cached synced-object map so next run reconciles cleanly
+            if path_changed {
+                conn.execute(
+                    "DELETE FROM backup_synced_objects WHERE target_id = ?1",
+                    params![id],
+                )?;
+            }
+        }
+        self.get_backup_target(id)
+    }
+
+    pub fn delete_backup_target(&self, id: i64) -> Result<()> {
+        let conn = self.writer.lock();
+        conn.execute("DELETE FROM backup_targets WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn update_backup_target_status(
+        &self,
+        id: i64,
+        last_backup_at: Option<i64>,
+        status: &str,
+        snapshot_id: Option<&str>,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp_millis();
+        let conn = self.writer.lock();
+        conn.execute(
+            "UPDATE backup_targets
+             SET last_backup_at = COALESCE(?1, last_backup_at),
+                 last_status = ?2,
+                 last_snapshot_id = COALESCE(?3, last_snapshot_id),
+                 updated_at = ?4
+             WHERE id = ?5",
+            params![last_backup_at, status, snapshot_id, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_synced_objects_map(&self, target_id: i64) -> Result<std::collections::HashMap<String, String>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT blake3, remote_rel_path FROM backup_synced_objects WHERE target_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![target_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    pub fn record_synced_object(
+        &self,
+        target_id: i64,
+        blake3: &str,
+        remote_rel_path: &str,
+        file_size: i64,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp_millis();
+        let conn = self.writer.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO backup_synced_objects (target_id, blake3, remote_rel_path, file_size, synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![target_id, blake3, remote_rel_path, file_size, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_synced_objects(&self, target_id: i64, blake3s: &[String]) -> Result<()> {
+        if blake3s.is_empty() {
+            return Ok(());
+        }
+        let conn = self.writer.lock();
+        for b in blake3s {
+            conn.execute(
+                "DELETE FROM backup_synced_objects WHERE target_id = ?1 AND blake3 = ?2",
+                params![target_id, b],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn record_backup_run(&self, run: &BackupRunRecord) -> Result<i64> {
+        let conn = self.writer.lock();
+        conn.execute(
+            "INSERT INTO backup_runs (
+                target_id, target_name, kind, snapshot_id, status, include_indexes,
+                total_files, transferred_files, transferred_bytes, skipped_files,
+                message, started_at, finished_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                run.target_id,
+                run.target_name,
+                run.kind,
+                run.snapshot_id.as_deref(),
+                run.status,
+                run.include_indexes as i64,
+                run.total_files,
+                run.transferred_files,
+                run.transferred_bytes,
+                run.skipped_files,
+                run.message.as_deref(),
+                run.started_at,
+                run.finished_at,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_backup_runs(&self, limit: usize) -> Result<Vec<BackupRunRecord>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, target_id, target_name, kind, snapshot_id, status, include_indexes,
+                    total_files, transferred_files, transferred_bytes, skipped_files,
+                    message, started_at, finished_at
+             FROM backup_runs ORDER BY started_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(BackupRunRecord {
+                    id: r.get(0)?,
+                    target_id: r.get(1)?,
+                    target_name: r.get(2)?,
+                    kind: r.get(3)?,
+                    snapshot_id: r.get(4)?,
+                    status: r.get(5)?,
+                    include_indexes: r.get::<_, i64>(6)? != 0,
+                    total_files: r.get(7)?,
+                    transferred_files: r.get(8)?,
+                    transferred_bytes: r.get(9)?,
+                    skipped_files: r.get(10)?,
+                    message: r.get(11)?,
+                    started_at: r.get(12)?,
+                    finished_at: r.get(13)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Update a restored photo's favorite flag directly.
+    pub fn set_photo_favorite_single(&self, photo_id: i64, favorite: bool) -> Result<()> {
+        let conn = self.writer.lock();
+        conn.execute(
+            "UPDATE photos SET is_favorite = ?1 WHERE id = ?2",
+            params![favorite as i64, photo_id],
+        )?;
+        Ok(())
+    }
+
+    /// Find person by exact name (case-sensitive) or create a new named person during restore.
+    pub fn find_or_create_named_person(&self, name: &str) -> Result<i64> {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            let conn = self.read_conn();
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM people WHERE name = ?1 LIMIT 1",
+                    params![trimmed],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing {
+                return Ok(id);
+            }
+        }
+        self.create_person(if trimmed.is_empty() { None } else { Some(trimmed) })
     }
 }

@@ -1,5 +1,6 @@
 mod ai;
 mod api;
+mod backup;
 mod config;
 mod media;
 mod pipeline;
@@ -64,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     spawn_workers(state.clone());
+    backup::spawn_backup_scheduler(state.clone());
 
     let app = api::build_router(state.clone());
 

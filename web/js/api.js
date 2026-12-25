@@ -186,6 +186,56 @@ export const api = {
   cancelUploadSession(uploadId) {
     return request(`/api/upload/session/${encodeURIComponent(uploadId)}`, { method: 'DELETE' });
   },
+  getBackupOverview() { return request('/api/backup/overview'); },
+  createBackupTarget(payload) {
+    return request('/api/backup/targets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+  updateBackupTarget(id, payload) {
+    return request(`/api/backup/targets/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteBackupTarget(id) { return request(`/api/backup/targets/${id}`, { method: 'DELETE' }); },
+  testBackupTargetInline(payload) {
+    return request('/api/backup/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+  testBackupTarget(id) { return request(`/api/backup/targets/${id}/test`, { method: 'POST' }); },
+  runBackupTarget(id, payload = {}) {
+    return request(`/api/backup/targets/${id}/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+  cancelBackupTask() { return request('/api/backup/cancel', { method: 'POST' }); },
+  listBackupSnapshots(id) { return request(`/api/backup/targets/${id}/snapshots`); },
+  diffBackupSnapshot(id, snapshotId) {
+    return request(`/api/backup/targets/${id}/snapshots/${encodeURIComponent(snapshotId)}/diff`);
+  },
+  restoreBackupSnapshot(id, payload) {
+    return request(`/api/backup/targets/${id}/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+  pruneBackupSnapshots(id, keep_count) {
+    return request(`/api/backup/targets/${id}/prune`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keep_count }),
+    });
+  },
   triggerReindex(target) {
     return request('/api/system/reindex', {
       method: 'POST',
