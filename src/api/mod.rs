@@ -6,12 +6,14 @@ pub mod upload;
 
 use crate::state::AppState;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{header, StatusCode, Uri};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use rust_embed::Embed;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
@@ -73,15 +75,36 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/system/perf", post(system::update_perf))
         .route("/system/perf/reset", post(system::reset_perf))
         .route("/system/autotune", post(system::run_autotune_api))
+        .route("/system/network", post(system::update_network))
         .route("/events", get(system::sse_events));
 
     Router::new()
         .nest("/api", api)
         .fallback(serve_web_asset)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_lan_policy,
+        ))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024)) // 64MB per chunk/direct upload request
         .layer(CompressionLayer::new())
         .layer(CorsLayer::permissive())
         .with_state(state)
+}
+
+async fn enforce_lan_policy(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !state.allow_lan() && !addr.ip().is_loopback() {
+        return (
+            StatusCode::FORBIDDEN,
+            "局域网访问已关闭，请在主机 Lumina 控制台开启「允许局域网访问」。",
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 async fn serve_web_asset(State(state): State<Arc<AppState>>, uri: Uri) -> Response {

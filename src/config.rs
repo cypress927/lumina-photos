@@ -16,9 +16,13 @@ pub struct CliArgs {
     #[arg(long, default_value = "./models")]
     pub models: PathBuf,
 
-    /// Bind host address (use 0.0.0.0 to allow LAN access)
-    #[arg(long, default_value = "127.0.0.1")]
-    pub host: String,
+    /// Bind host address (omit to follow saved setting, default 0.0.0.0 for LAN access; pass 127.0.0.1 for local-only)
+    #[arg(long)]
+    pub host: Option<String>,
+
+    /// Force localhost-only binding (127.0.0.1) for this launch
+    #[arg(long, default_value_t = false)]
+    pub local_only: bool,
 
     /// Bind HTTP port
     #[arg(long, default_value_t = 8088)]
@@ -43,7 +47,7 @@ pub struct AppConfig {
     pub fulltext_dir: PathBuf,
     pub originals_dir: PathBuf,
     pub uploads_dir: PathBuf,
-    pub host: String,
+    pub host_override: Option<String>,
     pub port: u16,
     pub dev_web: Option<PathBuf>,
     pub autotune: bool,
@@ -53,6 +57,11 @@ impl AppConfig {
     pub fn from_args(args: CliArgs) -> anyhow::Result<Self> {
         let data_dir = args.data;
         let models_dir = args.models;
+        let host_override = if args.local_only {
+            Some("127.0.0.1".to_string())
+        } else {
+            args.host
+        };
 
         let cfg = Self {
             db_path: data_dir.join("library.db"),
@@ -63,7 +72,7 @@ impl AppConfig {
             uploads_dir: data_dir.join("uploads"),
             data_dir,
             models_dir,
-            host: args.host,
+            host_override,
             port: args.port,
             dev_web: args.dev_web,
             autotune: args.autotune,

@@ -292,6 +292,18 @@ button, input, select { font-family: inherit; color: inherit; }
 .status-pill.accent { background: rgba(79, 140, 255, 0.18); color: var(--accent); }
 .status-pill.off { background: rgba(139, 149, 168, 0.16); color: var(--text-muted); }
 
+.lan-url-box {
+  margin-top: 12px; padding: 12px; border-radius: 10px;
+  background: var(--bg); border: 1px solid var(--border);
+}
+.lan-url-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.lan-url-item {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 5px 10px; border-radius: 8px;
+  background: var(--bg-elev); border: 1px solid var(--border-strong);
+}
+.lan-url-item code { font-family: Consolas, monospace; font-size: 13px; color: var(--accent); user-select: all; }
+
 .hw-strip {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px;
   padding: 12px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border);

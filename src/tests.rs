@@ -5,6 +5,8 @@ use crate::search::fulltext::{FullTextDocument, FullTextIndex};
 use crate::search::geo::OfflineGeocoder;
 use crate::search::query_parser::parse_query;
 use crate::search::vector::VectorIndex;
+use crate::state::{is_loopback_host, is_usable_lan_v4};
+use std::net::Ipv4Addr;
 use crate::storage::db::{Database, NewPhotoInput};
 use crate::storage::pack::PackStore;
 use image::{DynamicImage, Rgb, RgbImage};
@@ -277,6 +279,17 @@ fn test_hardware_detection_and_perf_profile_bounds() {
     assert_eq!(ws_prof.intra_threads, 2);
     assert_eq!(ws_prof.clip_batch_size, 4);
     assert!(ws_prof.clip_workers >= 4 && ws_prof.clip_workers <= 6);
+
+    assert!(is_loopback_host("127.0.0.1"));
+    assert!(is_loopback_host("localhost"));
+    assert!(is_loopback_host("::1"));
+    assert!(!is_loopback_host("0.0.0.0"));
+    assert!(!is_loopback_host("192.168.1.10"));
+    assert!(is_usable_lan_v4(Ipv4Addr::new(192, 168, 1, 13)));
+    assert!(!is_usable_lan_v4(Ipv4Addr::new(198, 18, 0, 1)));
+    assert!(!is_usable_lan_v4(Ipv4Addr::new(198, 18, 0, 0)));
+    assert!(!is_usable_lan_v4(Ipv4Addr::new(169, 254, 1, 2)));
+    assert!(!is_usable_lan_v4(Ipv4Addr::new(127, 0, 0, 1)));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

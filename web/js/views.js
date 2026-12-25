@@ -484,7 +484,7 @@ let lastAutotuneReport = null;
 
 export async function renderSystemView(viewport, onRefreshGlobal) {
   const status = await api.getSystemStatus();
-  const { stats, pipeline, models, storage, hardware, perf } = status;
+  const { stats, pipeline, models, storage, hardware, perf, network } = status;
 
   const modes = [
     { id: 'silent', title: '静默模式', desc: '单线程低频，完全不卡日常使用' },
@@ -555,6 +555,58 @@ export async function renderSystemView(viewport, onRefreshGlobal) {
           .join('')}
       </div>
     </div>
+
+    ${
+      network
+        ? `<div class="panel-box">
+      <h3>
+        <span style="display:flex;align-items:center;gap:8px">
+          网络与局域网访问
+          <span class="status-pill ${network.allow_lan ? 'ok' : 'off'}">${
+            network.allow_lan ? `局域网可访问 (${escapeHtml(network.bind_host)}:${network.port})` : `仅限本机 (${escapeHtml(network.bind_host)}:${network.port})`
+          }</span>
+        </span>
+        <span style="font-size:12px;color:var(--text-muted)">切换后立即热生效并持久化保存</span>
+      </h3>
+      <div class="throttle-group">
+        <button class="throttle-btn ${network.allow_lan ? 'active' : ''}" data-lan-toggle="true">
+          <strong>🌐 允许局域网访问</strong>
+          <span>同 Wi-Fi / 局域网内的手机、平板和电脑均可直接浏览与上传</span>
+        </button>
+        <button class="throttle-btn ${!network.allow_lan ? 'active' : ''}" data-lan-toggle="false">
+          <strong>🔒 仅限本机访问</strong>
+          <span>仅监听 127.0.0.1，拒绝来自局域网其他设备的连接</span>
+        </button>
+      </div>
+      ${
+        network.allow_lan
+          ? `<div class="lan-url-box">
+              <div style="font-size:12px;color:var(--text-muted);margin-bottom:6px">同局域网设备可在浏览器直接输入以下地址访问：</div>
+              <div class="lan-url-list">
+                ${
+                  network.lan_urls?.length
+                    ? network.lan_urls
+                        .map(
+                          (u) => `<div class="lan-url-item">
+                            <code>${escapeHtml(u)}</code>
+                            <button class="btn btn-ghost btn-xs" data-copy-url="${escapeHtml(u)}">复制地址</button>
+                          </div>`
+                        )
+                        .join('')
+                    : `<div class="lan-url-item"><code>http://&lt;本机局域网IP&gt;:${network.port}</code></div>`
+                }
+              </div>
+              <div style="font-size:11.5px;color:var(--text-muted);margin-top:8px">
+                提示：若手机或其他电脑无法打开，请在主机 Windows 防火墙中允许 <code>lumina.exe</code> 通过「专用网络」，或确保端口 ${network.port} 已放行。
+              </div>
+            </div>`
+          : `<div style="font-size:12px;color:var(--text-muted);margin-top:10px">
+              当前仅本机 <code>${escapeHtml(network.local_url)}</code> 可访问；需要用手机上传照片时随时点击上方「允许局域网访问」即可即时开启。
+            </div>`
+      }
+    </div>`
+        : ''
+    }
 
     ${
       hardware && perf
@@ -779,6 +831,51 @@ export async function renderSystemView(viewport, onRefreshGlobal) {
       toast(`已切换后台算力模式：${btn.querySelector('strong').textContent}`);
       renderSystemView(viewport, onRefreshGlobal);
       onRefreshGlobal();
+    });
+  });
+
+  viewport.querySelectorAll('[data-lan-toggle]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const allow = btn.dataset.lanToggle === 'true';
+      if (network && network.allow_lan === allow) return;
+      if (!allow && location.hostname !== '127.0.0.1' && location.hostname !== 'localhost') {
+        if (!confirm('你当前正通过局域网地址访问，关闭局域网访问后当前页面将断开连接（仅可在主机 127.0.0.1 重新打开）。确定关闭？')) {
+          return;
+        }
+      }
+      try {
+        await api.updateNetwork(allow);
+        toast(allow ? '已开启局域网访问（热生效）' : '已切换为仅限本机访问（热生效）');
+        // Brief pause while HTTP listener cleanly rebinds
+        setTimeout(() => {
+          renderSystemView(viewport, onRefreshGlobal).catch(() => {});
+        }, 380);
+      } catch (err) {
+        toast(`切换网络模式失败：${err.message}`);
+      }
+    });
+  });
+
+  viewport.querySelectorAll('[data-copy-url]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const url = btn.dataset.copyUrl;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(url);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = url;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }
+        toast(`已复制：${url}`);
+      } catch {
+        toast(`请手动复制：${url}`);
+      }
     });
   });
 

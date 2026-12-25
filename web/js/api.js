@@ -175,6 +175,13 @@ export const api = {
   },
   resetPerf() { return request('/api/system/perf/reset', { method: 'POST' }); },
   runAutotune() { return request('/api/system/autotune', { method: 'POST' }); },
+  updateNetwork(allow_lan) {
+    return request('/api/system/network', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allow_lan }),
+    });
+  },
   triggerReindex(target) {
     return request('/api/system/reindex', {
       method: 'POST',

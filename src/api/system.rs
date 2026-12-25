@@ -3,7 +3,7 @@ use crate::ai::hardware::{HardwareInfo, PerfProfile};
 use crate::ai::runtime::ModelStatus;
 use crate::pipeline::worker::{PipelineStatus, ThrottleMode};
 use crate::search::engine::SearchEngine;
-use crate::state::AppState;
+use crate::state::{detect_lan_ipv4s, AppState};
 use crate::storage::db::{LibraryStats, FLAG_CLIP, FLAG_FACE, FLAG_OCR};
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -12,10 +12,39 @@ use axum::Json;
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkStatus {
+    pub allow_lan: bool,
+    pub bind_host: String,
+    pub port: u16,
+    pub local_url: String,
+    pub lan_urls: Vec<String>,
+    pub cli_pinned_host: Option<String>,
+}
+
+fn build_network_status(state: &AppState) -> NetworkStatus {
+    let allow_lan = state.allow_lan();
+    let bind_host = state.bind_host();
+    let port = state.cfg.port;
+    let lan_urls = detect_lan_ipv4s()
+        .into_iter()
+        .map(|ip| format!("http://{ip}:{port}"))
+        .collect();
+    NetworkStatus {
+        allow_lan,
+        bind_host,
+        port,
+        local_url: format!("http://127.0.0.1:{port}"),
+        lan_urls,
+        cli_pinned_host: state.cfg.host_override.clone(),
+    }
+}
 
 #[derive(Serialize)]
 pub struct StorageBreakdown {
@@ -36,6 +65,7 @@ pub struct SystemStatusResp {
     pub storage: StorageBreakdown,
     pub hardware: HardwareInfo,
     pub perf: PerfProfile,
+    pub network: NetworkStatus,
 }
 
 pub async fn get_status(
@@ -75,7 +105,38 @@ pub async fn get_status(
         storage,
         hardware: state.hardware.clone(),
         perf: state.current_perf(),
+        network: build_network_status(&state),
     }))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateNetworkReq {
+    pub allow_lan: bool,
+}
+
+pub async fn update_network(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpdateNetworkReq>,
+) -> Result<Json<NetworkStatus>, (StatusCode, String)> {
+    let prev_host = state.bind_host();
+    state.allow_lan.store(req.allow_lan, Ordering::Relaxed);
+    let _ = state
+        .db
+        .set_setting("allow_lan", if req.allow_lan { "true" } else { "false" });
+
+    let next_host = state.bind_host();
+    let status = build_network_status(&state);
+
+    if next_host != prev_host {
+        let st = Arc::clone(&state);
+        // Trigger listener hot-rebind right after this HTTP response flushes to the client
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            st.trigger_rebind();
+        });
+    }
+
+    Ok(Json(status))
 }
 
 #[derive(Deserialize)]
@@ -296,12 +357,17 @@ pub async fn sse_events(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = state.events.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+    let mut rebind_rx = state.rebind_tx.subscribe();
+    let base_stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
         Ok(ev) => {
             let data = serde_json::to_string(&ev.payload).unwrap_or_else(|_| "{}".to_string());
             Some(Ok(Event::default().event(ev.kind).data(data)))
         }
         Err(_) => None,
+    });
+    // Terminate SSE cleanly when server shuts down or rebinds listener so socket releases in <10ms
+    let stream = futures::StreamExt::take_until(base_stream, async move {
+        let _ = rebind_rx.changed().await;
     });
     Sse::new(stream).keep_alive(
         KeepAlive::new()
