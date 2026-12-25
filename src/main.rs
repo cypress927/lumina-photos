@@ -34,6 +34,26 @@ async fn main() -> anyhow::Result<()> {
 
     let state = AppState::initialize(cfg.clone())?;
     let models = state.ai.status();
+    let perf = state.current_perf();
+    tracing::info!(
+        "  Hardware   : {} ({}T, {:.1} GB RAM, GPU={:?}, id={})",
+        state.hardware.cpu_name,
+        state.hardware.logical_cores,
+        state.hardware.total_ram_mb as f64 / 1024.0,
+        state.hardware.gpus,
+        state.hardware.machine_id
+    );
+    tracing::info!(
+        "  PerfProfile: [{}] CLIP={}(batch={},w={}) | CPU={}w x {}T | Vec={}T | TurboWorkers={}",
+        perf.source,
+        perf.clip_backend,
+        perf.clip_batch_size,
+        perf.clip_workers,
+        perf.cpu_workers,
+        perf.intra_threads,
+        perf.vector_threads,
+        perf.turbo_workers()
+    );
     tracing::info!(
         "  Engines    : Visual256=OK | FullText(Jieba+Tantivy)=OK | Geo={} places | CLIP={} | OCR={} | Face={}",
         state.geocoder.place_count(),

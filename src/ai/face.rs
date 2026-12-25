@@ -1,4 +1,5 @@
 use crate::ai::clip::{build_session, l2_normalize};
+use crate::ai::pool::SessionPool;
 use crate::media::processor::encode_webp;
 use anyhow::Result;
 use image::{DynamicImage, GenericImageView};
@@ -6,7 +7,6 @@ use ndarray::Array4;
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
-use parking_lot::Mutex;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -21,10 +21,10 @@ pub struct DetectedFace {
     pub avatar_webp: Option<Vec<u8>>,
 }
 
-/// InsightFace SCRFD + MobileFaceNet/ArcFace ONNX engine for CPU / iGPU.
+/// InsightFace SCRFD + MobileFaceNet/ArcFace ONNX engine backed by lock-free `SessionPool`s.
 pub struct FaceEngine {
-    det_session: Mutex<Session>,
-    rec_session: Mutex<Session>,
+    det_pool: SessionPool<Session>,
+    rec_pool: SessionPool<Session>,
 }
 
 impl FaceEngine {
@@ -32,6 +32,7 @@ impl FaceEngine {
         env: &Environment,
         models_root: &Path,
         face_dir: &Path,
+        workers: usize,
         threads: usize,
     ) -> Result<Option<Self>> {
         let det_path = ["det.onnx", "det_500m.onnx", "det_2.5g.onnx", "det_10g.onnx"]
@@ -47,12 +48,16 @@ impl FaceEngine {
             return Ok(None);
         };
 
-        // Fast CPU AVX2 loading (~0.1s) avoids DirectML dynamic-batch shader stall
-        let det_session = build_session(env, models_root, &det_path, threads, false)?;
-        let rec_session = build_session(env, models_root, &rec_path, threads, false)?;
+        let count = workers.clamp(1, 8);
+        let mut dets = Vec::with_capacity(count);
+        let mut recs = Vec::with_capacity(count);
+        for _ in 0..count {
+            dets.push(build_session(env, models_root, &det_path, threads, false)?);
+            recs.push(build_session(env, models_root, &rec_path, threads, false)?);
+        }
         Ok(Some(Self {
-            det_session: Mutex::new(det_session),
-            rec_session: Mutex::new(rec_session),
+            det_pool: SessionPool::new(dets),
+            rec_pool: SessionPool::new(recs),
         }))
     }
 
@@ -126,7 +131,7 @@ impl FaceEngine {
         }
 
         let tensor = Tensor::from_array(arr)?;
-        let mut sess = self.det_session.lock();
+        let mut sess = self.det_pool.acquire();
         let in_name = sess
             .inputs()
             .first()
@@ -184,7 +189,7 @@ impl FaceEngine {
             }
         }
         let tensor = Tensor::from_array(arr)?;
-        let mut sess = self.rec_session.lock();
+        let mut sess = self.rec_pool.acquire();
         let in_name = sess
             .inputs()
             .first()

@@ -1,20 +1,19 @@
 use crate::ai::clip::build_session;
+use crate::ai::pool::SessionPool;
 use anyhow::Result;
 use image::{DynamicImage, GenericImageView};
 use ndarray::Array4;
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
-use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::path::Path;
 
-/// RapidOCR / PaddleOCR (PP-OCRv4 / PP-OCRv5) ONNX Engine with **Det-First Fast Skip**:
-/// Runs lightweight text detection first; if 0 text boxes are found (true for ~75% of
-/// everyday photos), skips recognition completely to save huge CPU/iGPU time!
+/// RapidOCR / PaddleOCR (PP-OCRv4 / PP-OCRv5) ONNX Engine with **Det-First Fast Skip**
+/// backed by lock-free `SessionPool`s for true multi-worker CPU parallelism!
 pub struct OcrEngine {
-    det_session: Mutex<Session>,
-    rec_session: Mutex<Session>,
+    det_pool: SessionPool<Session>,
+    rec_pool: SessionPool<Session>,
     dict: Vec<String>,
 }
 
@@ -23,6 +22,7 @@ impl OcrEngine {
         env: &Environment,
         models_root: &Path,
         ocr_dir: &Path,
+        workers: usize,
         threads: usize,
     ) -> Result<Option<Self>> {
         let det_path = ["det.onnx", "ch_PP-OCRv4_det_infer.onnx", "ch_PP-OCRv5_det_infer.onnx"]
@@ -49,13 +49,17 @@ impl OcrEngine {
         }
         dict.push(" ".to_string());
 
-        // Dynamic-shape OCR models run fast & start instantly on CPU AVX2
-        let det_session = build_session(env, models_root, &det_path, threads, false)?;
-        let rec_session = build_session(env, models_root, &rec_path, threads, false)?;
+        let count = workers.clamp(1, 8);
+        let mut dets = Vec::with_capacity(count);
+        let mut recs = Vec::with_capacity(count);
+        for _ in 0..count {
+            dets.push(build_session(env, models_root, &det_path, threads, false)?);
+            recs.push(build_session(env, models_root, &rec_path, threads, false)?);
+        }
 
         Ok(Some(Self {
-            det_session: Mutex::new(det_session),
-            rec_session: Mutex::new(rec_session),
+            det_pool: SessionPool::new(dets),
+            rec_pool: SessionPool::new(recs),
             dict,
         }))
     }
@@ -115,7 +119,7 @@ impl OcrEngine {
         }
 
         let tensor = Tensor::from_array(arr)?;
-        let mut sess = self.det_session.lock();
+        let mut sess = self.det_pool.acquire();
         let in_name = sess
             .inputs()
             .first()
@@ -216,7 +220,7 @@ impl OcrEngine {
         }
 
         let tensor = Tensor::from_array(arr)?;
-        let mut sess = self.rec_session.lock();
+        let mut sess = self.rec_pool.acquire();
         let in_name = sess
             .inputs()
             .first()

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
@@ -47,6 +48,7 @@ struct VectorState {
 pub struct VectorIndex {
     path: PathBuf,
     state: RwLock<VectorState>,
+    pool: RwLock<Option<Arc<rayon::ThreadPool>>>,
 }
 
 impl VectorIndex {
@@ -140,7 +142,21 @@ impl VectorIndex {
                 id_to_slot,
                 file,
             }),
+            pool: RwLock::new(None),
         })
+    }
+
+    /// Attach a shared Rayon thread pool configured by `PerfProfile::vector_threads`.
+    pub fn set_thread_pool(&self, pool: Arc<rayon::ThreadPool>) {
+        *self.pool.write() = Some(pool);
+    }
+
+    fn run_in_pool<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        let pool = self.pool.read().clone();
+        match pool {
+            Some(p) => p.install(f),
+            None => f(),
+        }
     }
 
     fn calc_record_bytes(dim: usize) -> usize {
@@ -344,30 +360,34 @@ impl VectorIndex {
         let (q_bin, q_i8) = Self::quantize(query, st.bin_words);
         let n = st.ids.len();
 
+        let st_ref: &VectorState = &st;
+
         // Fast exact path when int8 vectors fit comfortably in RAM (< 60k photos)
-        if let Some(ref cache) = st.int8_cache {
-            let dim = st.dim;
-            let mut scored: Vec<VectorMatch> = (0..n)
-                .into_par_iter()
-                .filter_map(|slot| {
-                    if st.active[slot] == 0 {
-                        return None;
-                    }
-                    let id = st.ids[slot];
-                    if let Some(mask) = allowed {
-                        if !mask.contains(id as u32) {
+        if let Some(ref cache) = st_ref.int8_cache {
+            let dim = st_ref.dim;
+            let mut scored: Vec<VectorMatch> = self.run_in_pool(|| {
+                (0..n)
+                    .into_par_iter()
+                    .filter_map(|slot| {
+                        if st_ref.active[slot] == 0 {
                             return None;
                         }
-                    }
-                    let off = slot * dim;
-                    let score = Self::dot_i8(&q_i8, &cache[off..off + dim]);
-                    if score >= min_score {
-                        Some(VectorMatch { id, score })
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+                        let id = st_ref.ids[slot];
+                        if let Some(mask) = allowed {
+                            if !mask.contains(id as u32) {
+                                return None;
+                            }
+                        }
+                        let off = slot * dim;
+                        let score = Self::dot_i8(&q_i8, &cache[off..off + dim]);
+                        if score >= min_score {
+                            Some(VectorMatch { id, score })
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            });
 
             scored.sort_unstable_by(|a, b| {
                 b.score
@@ -381,25 +401,27 @@ impl VectorIndex {
         // Million-scale two-stage path:
         // Stage 1: Parallel hardware-POPCNT binary Hamming scan over RAM binary_codes
         let oversample = (top_k * 12).clamp(400, 2000);
-        let words = st.bin_words;
+        let words = st_ref.bin_words;
 
-        let mut coarse: Vec<(u32, usize)> = (0..n)
-            .into_par_iter()
-            .filter_map(|slot| {
-                if st.active[slot] == 0 {
-                    return None;
-                }
-                let id = st.ids[slot];
-                if let Some(mask) = allowed {
-                    if !mask.contains(id as u32) {
+        let mut coarse: Vec<(u32, usize)> = self.run_in_pool(|| {
+            (0..n)
+                .into_par_iter()
+                .filter_map(|slot| {
+                    if st_ref.active[slot] == 0 {
                         return None;
                     }
-                }
-                let off = slot * words;
-                let dist = Self::hamming(&q_bin, &st.binary_codes[off..off + words]);
-                Some((dist, slot))
-            })
-            .collect();
+                    let id = st_ref.ids[slot];
+                    if let Some(mask) = allowed {
+                        if !mask.contains(id as u32) {
+                            return None;
+                        }
+                    }
+                    let off = slot * words;
+                    let dist = Self::hamming(&q_bin, &st_ref.binary_codes[off..off + words]);
+                    Some((dist, slot))
+                })
+                .collect()
+        });
 
         if coarse.len() > oversample {
             coarse.select_nth_unstable_by_key(oversample, |x| x.0);
@@ -407,21 +429,23 @@ impl VectorIndex {
         }
 
         // Stage 2: Exact INT8 dot-product rescore from OS-cached positional disk reads
-        let mut rescored: Vec<VectorMatch> = coarse
-            .into_par_iter()
-            .filter_map(|(_, slot)| {
-                let vec_i8 = Self::read_slot_int8(&st, slot).ok()?;
-                let score = Self::dot_i8(&q_i8, &vec_i8);
-                if score >= min_score {
-                    Some(VectorMatch {
-                        id: st.ids[slot],
-                        score,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let mut rescored: Vec<VectorMatch> = self.run_in_pool(|| {
+            coarse
+                .into_par_iter()
+                .filter_map(|(_, slot)| {
+                    let vec_i8 = Self::read_slot_int8(st_ref, slot).ok()?;
+                    let score = Self::dot_i8(&q_i8, &vec_i8);
+                    if score >= min_score {
+                        Some(VectorMatch {
+                            id: st_ref.ids[slot],
+                            score,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        });
 
         rescored.sort_unstable_by(|a, b| {
             b.score
@@ -464,32 +488,36 @@ impl VectorIndex {
         // Max Hamming distance heuristic for high cosine similarity
         let max_hamming = ((st.dim as f32) * (1.0 - similarity_threshold).max(0.05) * 1.4) as u32;
 
+        let st_ref: &VectorState = &st;
         // Union-Find over active_slots indices
         let m = active_slots.len();
-        let pairs: Vec<(usize, usize)> = (0..m)
-            .into_par_iter()
-            .flat_map_iter(|i| {
-                let s_i = active_slots[i];
-                let b_i = &st.binary_codes[s_i * words..(s_i + 1) * words];
-                let mut local = Vec::new();
-                // Check next 250 neighbors in reverse-chronological order (catches burst shots + nearby dupes fast)
-                let end = (i + 250).min(m);
-                for j in (i + 1)..end {
-                    let s_j = active_slots[j];
-                    let b_j = &st.binary_codes[s_j * words..(s_j + 1) * words];
-                    if Self::hamming(b_i, b_j) <= max_hamming {
-                        if let (Ok(v_i), Ok(v_j)) =
-                            (Self::read_slot_int8(&st, s_i), Self::read_slot_int8(&st, s_j))
-                        {
-                            if Self::dot_i8(&v_i, &v_j) >= similarity_threshold {
-                                local.push((i, j));
+        let pairs: Vec<(usize, usize)> = self.run_in_pool(|| {
+            (0..m)
+                .into_par_iter()
+                .flat_map_iter(|i| {
+                    let s_i = active_slots[i];
+                    let b_i = &st_ref.binary_codes[s_i * words..(s_i + 1) * words];
+                    let mut local = Vec::new();
+                    // Check next 250 neighbors in reverse-chronological order (catches burst shots + nearby dupes fast)
+                    let end = (i + 250).min(m);
+                    for j in (i + 1)..end {
+                        let s_j = active_slots[j];
+                        let b_j = &st_ref.binary_codes[s_j * words..(s_j + 1) * words];
+                        if Self::hamming(b_i, b_j) <= max_hamming {
+                            if let (Ok(v_i), Ok(v_j)) = (
+                                Self::read_slot_int8(st_ref, s_i),
+                                Self::read_slot_int8(st_ref, s_j),
+                            ) {
+                                if Self::dot_i8(&v_i, &v_j) >= similarity_threshold {
+                                    local.push((i, j));
+                                }
                             }
                         }
                     }
-                }
-                local
-            })
-            .collect();
+                    local
+                })
+                .collect()
+        });
 
         let mut parent: Vec<usize> = (0..m).collect();
         fn find(p: &mut [usize], mut x: usize) -> usize {

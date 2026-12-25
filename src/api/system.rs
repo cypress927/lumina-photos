@@ -1,3 +1,5 @@
+use crate::ai::autotune::{self, AutotuneReport};
+use crate::ai::hardware::{HardwareInfo, PerfProfile};
 use crate::ai::runtime::ModelStatus;
 use crate::pipeline::worker::{PipelineStatus, ThrottleMode};
 use crate::search::engine::SearchEngine;
@@ -11,7 +13,7 @@ use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
@@ -32,6 +34,8 @@ pub struct SystemStatusResp {
     pub pipeline: PipelineStatus,
     pub models: ModelStatus,
     pub storage: StorageBreakdown,
+    pub hardware: HardwareInfo,
+    pub perf: PerfProfile,
 }
 
 pub async fn get_status(
@@ -61,7 +65,7 @@ pub async fn get_status(
         vectors_bytes,
         db_bytes,
         geo_places: state.geocoder.place_count(),
-        cpu_cores: num_cpus::get(),
+        cpu_cores: state.hardware.logical_cores,
     };
 
     Ok(Json(SystemStatusResp {
@@ -69,6 +73,8 @@ pub async fn get_status(
         pipeline,
         models,
         storage,
+        hardware: state.hardware.clone(),
+        perf: state.current_perf(),
     }))
 }
 
@@ -88,13 +94,45 @@ pub async fn set_throttle(
     Ok(Json(status))
 }
 
+/// Safely pause background AI workers, drain in-flight jobs (up to 15s), execute a blocking
+/// engine reconfiguration/autotune operation under `autotune_lock`, and restore previous mode.
+async fn run_with_paused_pipeline<T, F>(
+    state: Arc<AppState>,
+    work: F,
+) -> Result<T, (StatusCode, String)>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<AppState>) -> anyhow::Result<T> + Send + 'static,
+{
+    let _guard = state.autotune_lock.lock().await;
+    let prev_mode = state.pipeline.mode();
+    state.pipeline.set_mode(ThrottleMode::Paused);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while state.pipeline.active_workers() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let st_for_work = Arc::clone(&state);
+    let join_res = tokio::task::spawn_blocking(move || work(st_for_work)).await;
+
+    state.pipeline.set_mode(prev_mode);
+    let p_status = state.pipeline.status(&state);
+    state.emit("pipeline", serde_json::to_value(&p_status).unwrap_or_default());
+
+    match join_res {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(e)) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
 pub async fn reload_models(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let st = Arc::clone(&state);
-    let (models, queued) = tokio::task::spawn_blocking(move || {
-        let threads = (num_cpus::get() / 2).clamp(2, 8);
-        st.ai.reload_models(threads);
+    let (models, queued) = run_with_paused_pipeline(state, |st| {
+        let profile = st.current_perf();
+        st.ai.reload_models(&profile);
         let mut q = 0usize;
         if st.ai.has_clip() {
             q += st.db.enqueue_missing_stage_jobs("ai_index", FLAG_CLIP, 50).unwrap_or(0);
@@ -108,15 +146,106 @@ pub async fn reload_models(
         if q > 0 {
             st.pipeline.notify_new_work();
         }
-        (st.ai.status(), q)
+        Ok((st.ai.status(), q))
     })
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .await?;
 
     Ok(Json(serde_json::json!({
         "models": models,
         "enqueued_jobs": queued
     })))
+}
+
+#[derive(Deserialize)]
+pub struct UpdatePerfReq {
+    pub clip_backend: Option<String>,
+    pub clip_batch_size: Option<usize>,
+    pub clip_workers: Option<usize>,
+    pub cpu_workers: Option<usize>,
+    pub intra_threads: Option<usize>,
+    pub vector_threads: Option<usize>,
+}
+
+pub async fn update_perf(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpdatePerfReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (perf, models, pipeline) = run_with_paused_pipeline(state, move |st| {
+        let mut next = st.current_perf();
+        if let Some(b) = req.clip_backend {
+            next.clip_backend = b;
+        }
+        if let Some(bs) = req.clip_batch_size {
+            next.clip_batch_size = bs;
+        }
+        if let Some(cw) = req.clip_workers {
+            next.clip_workers = cw;
+        }
+        if let Some(w) = req.cpu_workers {
+            next.cpu_workers = w;
+        }
+        if let Some(t) = req.intra_threads {
+            next.intra_threads = t;
+        }
+        if let Some(vt) = req.vector_threads {
+            next.vector_threads = vt;
+        }
+        next.source = "manual".into();
+        next.measured_tps = None;
+        next.notes = Some("用户手动微调配置（已绑定本机硬件指纹持久化保存）".into());
+
+        let applied = st.apply_perf_profile(next, true);
+        Ok((applied, st.ai.status(), st.pipeline.status(&st)))
+    })
+    .await?;
+
+    Ok(Json(serde_json::json!({
+        "perf": perf,
+        "models": models,
+        "pipeline": pipeline
+    })))
+}
+
+pub async fn reset_perf(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (perf, models, pipeline) = run_with_paused_pipeline(state, |st| {
+        let default_prof = PerfProfile::heuristic(&st.hardware);
+        let applied = st.apply_perf_profile(default_prof, true);
+        Ok((applied, st.ai.status(), st.pipeline.status(&st)))
+    })
+    .await?;
+
+    Ok(Json(serde_json::json!({
+        "perf": perf,
+        "models": models,
+        "pipeline": pipeline
+    })))
+}
+
+pub async fn run_autotune_api(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<AutotuneReport>, (StatusCode, String)> {
+    let report = run_with_paused_pipeline(state, |st| {
+        // Drop active ONNX sessions so RAM/GPU is completely free for live benchmarking
+        st.ai.unload_engines();
+        match autotune::run_autotune(st.ai.env(), &st.cfg, &st.hardware) {
+            Ok(mut rep) => {
+                let applied = st.apply_perf_profile(rep.selected_profile.clone(), true);
+                rep.selected_profile = applied;
+                Ok(rep)
+            }
+            Err(e) => {
+                // Recover previous engines cleanly on failure
+                let prev = st.current_perf();
+                st.ai.reload_models(&prev);
+                Err(e)
+            }
+        }
+    })
+    .await?;
+
+    Ok(Json(report))
 }
 
 #[derive(Deserialize)]

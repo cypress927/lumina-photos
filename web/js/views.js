@@ -480,9 +480,11 @@ export async function renderDuplicatesView(viewport, { onOpenLightbox, onRefresh
 
 // ---- AI Pipeline, Throttle & Portable Models Control Center ----
 
+let lastAutotuneReport = null;
+
 export async function renderSystemView(viewport, onRefreshGlobal) {
   const status = await api.getSystemStatus();
-  const { stats, pipeline, models, storage } = status;
+  const { stats, pipeline, models, storage, hardware, perf } = status;
 
   const modes = [
     { id: 'silent', title: '静默模式', desc: '单线程低频，完全不卡日常使用' },
@@ -491,10 +493,23 @@ export async function renderSystemView(viewport, onRefreshGlobal) {
     { id: 'paused', title: '暂停索引', desc: '挂起后台 AI 队列，零 CPU 占用' },
   ];
 
+  const sourceMap = {
+    autotuned: { label: '本机实测最优', cls: 'ok' },
+    manual: { label: '手动微调', cls: 'accent' },
+    heuristic: { label: '安全默认配置', cls: 'off' },
+  };
+  const srcMeta = sourceMap[perf?.source] || sourceMap.heuristic;
+  const ramGb = hardware ? (hardware.total_ram_mb / 1024).toFixed(1) : '-';
+  const gpuText = hardware?.gpus?.length ? hardware.gpus.join(' / ') : '未检测到独立/核显 GPU';
+  const showReport =
+    lastAutotuneReport &&
+    hardware &&
+    lastAutotuneReport.hardware?.machine_id === hardware.machine_id;
+
   viewport.innerHTML = `
     <div class="view-header">
       <span class="view-title">AI 算力调度与本地模型中心</span>
-      <div style="display:flex;gap:8px">
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button class="btn btn-primary btn-sm" id="sys-reload-models">↻ 重新扫描 models 目录</button>
         <button class="btn btn-ghost btn-sm" id="sys-reindex-ai">补全缺失 AI 索引</button>
         <button class="btn btn-ghost btn-sm" id="sys-reindex-ft">重建中文全文索引</button>
@@ -520,7 +535,7 @@ export async function renderSystemView(viewport, onRefreshGlobal) {
       <div class="stat-card">
         <div class="stat-label">后台队列 & 速率</div>
         <div class="stat-value">${pipeline.pending_jobs}</div>
-        <div class="stat-sub">活跃线程 ${pipeline.active_workers} · ${pipeline.rate_per_sec} 张/秒 · CPU ${storage.cpu_cores} 核</div>
+        <div class="stat-sub">并发 ${pipeline.active_workers}/${pipeline.max_workers} · ${pipeline.rate_per_sec} 张/秒 · ${storage.cpu_cores} 线程</div>
       </div>
     </div>
 
@@ -541,6 +556,154 @@ export async function renderSystemView(viewport, onRefreshGlobal) {
       </div>
     </div>
 
+    ${
+      hardware && perf
+        ? `<div class="panel-box">
+      <h3>
+        <span style="display:flex;align-items:center;gap:8px">
+          本机硬件自适应与性能调优
+          <span class="status-pill ${srcMeta.cls}">${srcMeta.label}</span>
+        </span>
+        <button class="btn btn-primary btn-sm" id="sys-autotune-btn">⚡ 一键本机性能自校准（约 15～40 秒）</button>
+      </h3>
+
+      <div class="hw-strip">
+        <div><span>处理器</span><strong>${escapeHtml(hardware.cpu_name)} (${hardware.logical_cores} 线程)</strong></div>
+        <div><span>系统内存</span><strong>${ramGb} GB</strong></div>
+        <div><span>显卡 / DirectML</span><strong>${escapeHtml(gpuText)}${hardware.directml_dll_present ? ' · DirectML 就绪' : ' · 纯 CPU'}</strong></div>
+        <div><span>本机硬件指纹</span><code>${escapeHtml(hardware.machine_id)}</code></div>
+      </div>
+
+      <div class="perf-chips">
+        <div class="perf-chip">
+          <span>CLIP 图像编码</span>
+          <strong>${
+            perf.clip_backend === 'directml'
+              ? `DirectML 核显 · 固定 Batch=${perf.clip_batch_size}`
+              : `CPU · ${perf.clip_workers} 实例 × ${perf.intra_threads} 线程`
+          }</strong>
+        </div>
+        <div class="perf-chip">
+          <span>OCR / 人脸并发池</span>
+          <strong>CPU · ${perf.cpu_workers} 实例 × ${perf.intra_threads} 线程</strong>
+        </div>
+        <div class="perf-chip">
+          <span>向量检索引擎</span>
+          <strong>${perf.vector_threads} 线程 POPCNT</strong>
+        </div>
+        ${
+          perf.measured_tps
+            ? `<div class="perf-chip highlight"><span>本机实测吞吐</span><strong>${perf.measured_tps} 张/秒</strong></div>`
+            : ''
+        }
+      </div>
+
+      ${
+        perf.notes
+          ? `<div style="font-size:12px;color:var(--text-muted);margin-top:10px">${escapeHtml(perf.notes)}（迁移至其他电脑时，程序会按新机器指纹自动适配并独立保存配置）</div>`
+          : ''
+      }
+
+      <div id="autotune-progress" style="display:none;margin-top:12px;padding:10px 12px;border-radius:8px;background:var(--accent-soft);color:var(--text);font-size:12.5px">
+        ⏳ 正在当前硬件上实测多组 CPU 并发方案、固定批次核显 DirectML 混跑及 10 万级向量检索延迟，后台索引已自动暂挂，完成后立即热重载...
+      </div>
+
+      ${
+        showReport
+          ? `<div class="perf-report">
+              <div class="perf-report-head">
+                <strong>本机实测对比报告（耗时 ${lastAutotuneReport.elapsed_sec}s）</strong>
+                <span>10 万向量检索：${lastAutotuneReport.vector_100k_ms} ms @ ${lastAutotuneReport.vector_threads}T</span>
+              </div>
+              <table class="perf-table">
+                <thead>
+                  <tr><th>候选配置</th><th>后端</th><th>吞吐 (张/秒)</th><th>耗时</th><th>结果</th></tr>
+                </thead>
+                <tbody>
+                  ${lastAutotuneReport.candidates
+                    .map((c) => {
+                      const isWinner =
+                        c.ok &&
+                        c.clip_backend === perf.clip_backend &&
+                        c.cpu_workers === perf.cpu_workers &&
+                        c.intra_threads === perf.intra_threads &&
+                        (c.clip_backend === 'directml'
+                          ? c.clip_batch_size === perf.clip_batch_size
+                          : c.clip_workers === perf.clip_workers);
+                      return `<tr class="${isWinner ? 'winner' : ''}">
+                        <td>${escapeHtml(c.label)}</td>
+                        <td>${c.clip_backend === 'directml' ? 'DirectML + CPU' : '纯 CPU'}</td>
+                        <td><strong>${c.ok ? c.tps.toFixed(2) : '-'}</strong></td>
+                        <td>${c.elapsed_ms ? (c.elapsed_ms / 1000).toFixed(2) + 's' : '-'}</td>
+                        <td>${
+                          isWinner
+                            ? '<span class="status-pill ok">✓ 已选用</span>'
+                            : c.ok
+                              ? '<span style="color:var(--text-muted)">已测</span>'
+                              : `<span style="color:var(--warn)">${escapeHtml(c.error || '不可用')}</span>`
+                        }</td>
+                      </tr>`;
+                    })
+                    .join('')}
+                </tbody>
+              </table>
+            </div>`
+          : ''
+      }
+
+      <details class="perf-advanced">
+        <summary>高级手动微调（实时热重载，无需重启）</summary>
+        <div class="perf-form-grid">
+          <label class="perf-field">
+            <span>CLIP 图像编码后端</span>
+            <select id="perf-clip-backend">
+              <option value="cpu" ${perf.clip_backend !== 'directml' ? 'selected' : ''}>CPU 多实例池（最稳通用）</option>
+              <option value="directml" ${perf.clip_backend === 'directml' ? 'selected' : ''} ${
+                hardware.directml_dll_present ? '' : 'disabled'
+              }>DirectML 核显/独显（固定批次微批处理）</option>
+            </select>
+          </label>
+          <label class="perf-field">
+            <span>DirectML 固定批次大小</span>
+            <select id="perf-clip-batch">
+              ${[1, 2, 4, 8]
+                .map((b) => `<option value="${b}" ${perf.clip_batch_size === b ? 'selected' : ''}>Batch = ${b}</option>`)
+                .join('')}
+            </select>
+          </label>
+          <label class="perf-field">
+            <span>CPU CLIP 并发实例数</span>
+            <input id="perf-clip-workers" type="number" min="1" max="8" value="${perf.clip_workers}" />
+          </label>
+          <label class="perf-field">
+            <span>OCR / 人脸 CPU 实例数</span>
+            <input id="perf-cpu-workers" type="number" min="1" max="10" value="${perf.cpu_workers}" />
+          </label>
+          <label class="perf-field">
+            <span>单实例推理线程 (intra)</span>
+            <select id="perf-intra-threads">
+              ${[1, 2, 4, 8]
+                .map((t) => `<option value="${t}" ${perf.intra_threads === t ? 'selected' : ''}>${t} 线程</option>`)
+                .join('')}
+            </select>
+          </label>
+          <label class="perf-field">
+            <span>向量检索线程数</span>
+            <input id="perf-vector-threads" type="number" min="1" max="${Math.min(16, hardware.logical_cores)}" value="${perf.vector_threads}" />
+          </label>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-muted);margin:8px 0 12px;line-height:1.5">
+          提示：大小核 CPU 推荐单实例 2 线程配合多实例并发以避免核间同步断崖；DirectML 仅作用于固定尺寸 CLIP-Img 并在后台自动攒批，避免动态尺寸重编译卡顿。
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-primary btn-sm" id="perf-save-btn">应用并热重载引擎</button>
+          <button class="btn btn-ghost btn-sm" id="perf-reset-btn">恢复本机安全默认</button>
+        </div>
+      </details>
+    </div>`
+        : ''
+    }
+
     <div class="panel-box">
       <h3>
         <span>本地引擎与模型状态</span>
@@ -552,7 +715,7 @@ export async function renderSystemView(viewport, onRefreshGlobal) {
             <strong>ONNX Runtime 推理引擎</strong>
             <span class="status-pill ${models.onnx_runtime_loaded ? 'ok' : 'off'}">${models.onnx_runtime_loaded ? '已就绪' : '未放入'}</span>
           </div>
-          <div style="font-size:12px;color:var(--text-muted)">${escapeHtml(models.onnx_runtime_path || '支持 OpenVINO (Intel核显) / DirectML (Windows核显) / CPU AVX2')}</div>
+          <div style="font-size:12px;color:var(--text-muted)">${escapeHtml(models.onnx_runtime_path || '支持 DirectML (Windows 核显/独显) / OpenVINO / CPU 多实例并发')}</div>
         </div>
         <div class="model-item">
           <div style="display:flex;justify-content:space-between;margin-bottom:6px">
@@ -584,10 +747,10 @@ export async function renderSystemView(viewport, onRefreshGlobal) {
         </div>
         <div class="model-item">
           <div style="display:flex;justify-content:space-between;margin-bottom:6px">
-            <strong>视频抽帧加速 (FFmpeg)</strong>
+            <strong>视频多关键帧抽帧 (FFmpeg)</strong>
             <span class="status-pill ${models.ffmpeg_available ? 'ok' : 'off'}">${models.ffmpeg_available ? '已检测' : '可选'}</span>
           </div>
-          <div style="font-size:12px;color:var(--text-muted)">放入 models/tools/ffmpeg.exe 可自动生成视频封面图</div>
+          <div style="font-size:12px;color:var(--text-muted)">支持视频关键帧语义/OCR/人脸索引及精准时间点跳转</div>
         </div>
       </div>
 
@@ -597,16 +760,16 @@ export async function renderSystemView(viewport, onRefreshGlobal) {
           : ''
       }
 
-      <div class="code-guide">便携式目录结构（整体打包拷贝即可零配置迁移）：
-├── lumina.exe                  # 单可执行文件（已内嵌全部 Web 前端）
+      <div class="code-guide">便携式目录结构（整体打包拷贝到任意电脑即可零配置迁移，换机自动重配）：
+├── lumina.exe                  # 单可执行文件（已内嵌全部 Web 前端，支持 --autotune 启动校准）
 ├── ${escapeHtml(storage.data_dir)}/   # 单一数据目录（原图 + library.db + 缩略图包 + 向量与全文索引）
 └── ${escapeHtml(models.models_dir)}/  # 模型目录
-    ├── onnxruntime.dll         # ONNX Runtime 动态库（可选 DirectML/OpenVINO/CPU 版）
+    ├── onnxruntime.dll         # ONNX Runtime 动态库（附带 DirectML.dll 解锁核显加速）
     ├── clip/                   # image_encoder.onnx + text_encoder.onnx + tokenizer.json [+ config.json]
     ├── ocr/                    # det.onnx + rec.onnx + dict.txt (PP-OCRv4/v5)
     ├── face/                   # det.onnx (SCRFD) + rec.onnx (w600k_mbf.onnx)
     ├── geo/                    # 可选 cities500.txt 升级全球 20 万精细地标
-    └── tools/                  # 可选 ffmpeg.exe 用于视频封面抽帧</div>
+    └── tools/                  # 可选 ffmpeg.exe 用于视频多关键帧抽帧与检索</div>
     </div>
   `;
 
@@ -617,6 +780,63 @@ export async function renderSystemView(viewport, onRefreshGlobal) {
       renderSystemView(viewport, onRefreshGlobal);
       onRefreshGlobal();
     });
+  });
+
+  document.getElementById('sys-autotune-btn')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const prog = document.getElementById('autotune-progress');
+    btn.disabled = true;
+    btn.textContent = '⏳ 正在本机实测校准...';
+    if (prog) prog.style.display = 'block';
+    try {
+      const report = await api.runAutotune();
+      lastAutotuneReport = report;
+      const p = report.selected_profile;
+      toast(
+        `校准完成（${report.elapsed_sec}s）！已切换至 ${
+          p.clip_backend === 'directml' ? `DirectML 核显(Batch=${p.clip_batch_size})` : `CPU(${p.clip_workers}w×${p.intra_threads}T)`
+        }${p.measured_tps ? ` · ${p.measured_tps} 张/秒` : ''}`,
+        4000
+      );
+      renderSystemView(viewport, onRefreshGlobal);
+      onRefreshGlobal();
+    } catch (err) {
+      toast(`校准失败：${err.message}`, 4000);
+      btn.disabled = false;
+      btn.textContent = '⚡ 一键本机性能自校准（约 15～40 秒）';
+      if (prog) prog.style.display = 'none';
+    }
+  });
+
+  document.getElementById('perf-save-btn')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = '正在热重载引擎...';
+    try {
+      await api.updatePerf({
+        clip_backend: document.getElementById('perf-clip-backend').value,
+        clip_batch_size: Number(document.getElementById('perf-clip-batch').value),
+        clip_workers: Number(document.getElementById('perf-clip-workers').value),
+        cpu_workers: Number(document.getElementById('perf-cpu-workers').value),
+        intra_threads: Number(document.getElementById('perf-intra-threads').value),
+        vector_threads: Number(document.getElementById('perf-vector-threads').value),
+      });
+      toast('已应用新配置并完成热重载');
+      renderSystemView(viewport, onRefreshGlobal);
+      onRefreshGlobal();
+    } catch (err) {
+      toast(`应用失败：${err.message}`);
+      btn.disabled = false;
+      btn.textContent = '应用并热重载引擎';
+    }
+  });
+
+  document.getElementById('perf-reset-btn')?.addEventListener('click', async () => {
+    lastAutotuneReport = null;
+    await api.resetPerf();
+    toast('已恢复本机安全启发式默认配置并热重载');
+    renderSystemView(viewport, onRefreshGlobal);
+    onRefreshGlobal();
   });
 
   document.getElementById('sys-reload-models').addEventListener('click', async () => {

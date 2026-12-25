@@ -5,10 +5,12 @@ use crate::storage::db::{FLAG_CLIP, FLAG_FACE, FLAG_OCR};
 use crate::storage::pack::PackLocation;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+
+const MAX_WORKER_SLOTS: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -38,16 +40,6 @@ impl ThrottleMode {
         }
     }
 
-    pub fn max_concurrency(&self) -> usize {
-        let cores = num_cpus::get();
-        match self {
-            Self::Paused => 0,
-            Self::Silent => 1,
-            Self::Balanced => (cores / 4).clamp(1, 3),
-            Self::Turbo => (cores / 2).clamp(2, 6),
-        }
-    }
-
     pub fn delay_ms(&self) -> u64 {
         match self {
             Self::Silent => 120,
@@ -62,6 +54,7 @@ impl ThrottleMode {
 pub struct PipelineStatus {
     pub mode: ThrottleMode,
     pub active_workers: u64,
+    pub max_workers: usize,
     pub processed_session: u64,
     pub rate_per_sec: f64,
     pub pending_jobs: i64,
@@ -80,6 +73,7 @@ pub struct StageCount {
 
 pub struct PipelineController {
     mode: RwLock<ThrottleMode>,
+    max_turbo_workers: AtomicUsize,
     wake: Notify,
     active_workers: AtomicU64,
     processed_session: AtomicU64,
@@ -87,9 +81,10 @@ pub struct PipelineController {
 }
 
 impl PipelineController {
-    pub fn new(initial_mode: &str) -> Self {
+    pub fn new(initial_mode: &str, turbo_workers: usize) -> Self {
         Self {
             mode: RwLock::new(ThrottleMode::from_str_lossy(initial_mode)),
+            max_turbo_workers: AtomicUsize::new(turbo_workers.clamp(1, MAX_WORKER_SLOTS)),
             wake: Notify::new(),
             active_workers: AtomicU64::new(0),
             processed_session: AtomicU64::new(0),
@@ -104,6 +99,29 @@ impl PipelineController {
     pub fn set_mode(&self, mode: ThrottleMode) {
         *self.mode.write() = mode;
         self.wake.notify_waiters();
+    }
+
+    pub fn set_turbo_workers(&self, turbo_workers: usize) {
+        self.max_turbo_workers
+            .store(turbo_workers.clamp(1, MAX_WORKER_SLOTS), Ordering::Relaxed);
+        self.wake.notify_waiters();
+    }
+
+    pub fn active_workers(&self) -> u64 {
+        self.active_workers.load(Ordering::Relaxed)
+    }
+
+    pub fn allowed_workers(&self) -> usize {
+        let turbo = self
+            .max_turbo_workers
+            .load(Ordering::Relaxed)
+            .clamp(1, MAX_WORKER_SLOTS);
+        match self.mode() {
+            ThrottleMode::Paused => 0,
+            ThrottleMode::Silent => 1,
+            ThrottleMode::Balanced => ((turbo + 1) / 2).max(1),
+            ThrottleMode::Turbo => turbo,
+        }
     }
 
     pub fn notify_new_work(&self) {
@@ -163,6 +181,7 @@ impl PipelineController {
         PipelineStatus {
             mode: self.mode(),
             active_workers: self.active_workers.load(Ordering::Relaxed),
+            max_workers: self.allowed_workers(),
             processed_session: self.processed_session.load(Ordering::Relaxed),
             rate_per_sec: rate,
             pending_jobs: pending_total,
@@ -172,10 +191,10 @@ impl PipelineController {
     }
 }
 
-/// Spawn background worker pool respecting CPU/iGPU throttle settings.
+/// Spawn background worker pool respecting adaptive `PerfProfile` + CPU/iGPU throttle settings.
+/// Idle worker slots park asynchronously at zero CPU cost and wake immediately upon hot-reload.
 pub fn spawn_workers(state: Arc<AppState>) {
-    let max_workers = ThrottleMode::Turbo.max_concurrency().max(2);
-    for worker_idx in 0..max_workers {
+    for worker_idx in 0..MAX_WORKER_SLOTS {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
             worker_loop(st, worker_idx).await;
@@ -186,7 +205,7 @@ pub fn spawn_workers(state: Arc<AppState>) {
 async fn worker_loop(state: Arc<AppState>, worker_idx: usize) {
     loop {
         let mode = state.pipeline.mode();
-        let allowed_workers = mode.max_concurrency();
+        let allowed_workers = state.pipeline.allowed_workers();
         if mode == ThrottleMode::Paused || worker_idx >= allowed_workers {
             tokio::select! {
                 _ = state.pipeline.wake.notified() => {},
@@ -422,12 +441,48 @@ fn run_video_ai_job(
         }
     }
 
+    // Precompute CLIP embeddings for all video keyframes in parallel (up to 4 threads) so
+    // DirectML Fixed-Batch GPU processes 4 keyframes in a single dispatch AND CPU SessionPool saturates!
+    let clip_vecs: Vec<Option<Vec<f32>>> = if need_clip {
+        if keyframes.len() <= 1 {
+            keyframes
+                .iter()
+                .map(|kf| state.ai.encode_image_clip(&kf.image).ok().flatten())
+                .collect()
+        } else {
+            let slots: Vec<parking_lot::Mutex<Option<Vec<f32>>>> = (0..keyframes.len())
+                .map(|_| parking_lot::Mutex::new(None))
+                .collect();
+            let cursor = AtomicUsize::new(0);
+            let n_threads = keyframes.len().min(4);
+            std::thread::scope(|s| {
+                for _ in 0..n_threads {
+                    let kfs = &keyframes;
+                    let out = &slots;
+                    let cur = &cursor;
+                    s.spawn(move || loop {
+                        let idx = cur.fetch_add(1, Ordering::Relaxed);
+                        if idx >= kfs.len() {
+                            break;
+                        }
+                        if let Ok(Some(vec)) = state.ai.encode_image_clip(&kfs[idx].image) {
+                            *out[idx].lock() = Some(vec);
+                        }
+                    });
+                }
+            });
+            slots.into_iter().map(|m| m.into_inner()).collect()
+        }
+    } else {
+        vec![None; keyframes.len()]
+    };
+
     let mut seen_ocr_lines = std::collections::HashSet::new();
     let mut agg_ocr_lines = Vec::new();
     let mut seen_people_in_video = std::collections::HashSet::new();
     let mut stored_poster_clip = false;
 
-    for kf in keyframes {
+    for (kf, clip_vec) in keyframes.into_iter().zip(clip_vecs.into_iter()) {
         let frame_ocr = if need_ocr {
             state.ai.run_ocr(&kf.image).ok().flatten().unwrap_or_default()
         } else {
@@ -462,7 +517,7 @@ fn run_video_ai_job(
         )?;
 
         if need_clip {
-            if let Ok(Some(vec)) = state.ai.encode_image_clip(&kf.image) {
+            if let Some(vec) = clip_vec {
                 state.video_clip_vectors.upsert(frame_id as u64, &vec)?;
                 if !stored_poster_clip {
                     state.clip_vectors.upsert(photo.id as u64, &vec)?;

@@ -1,6 +1,9 @@
+pub mod autotune;
 pub mod clip;
 pub mod face;
+pub mod hardware;
 pub mod ocr;
+pub mod pool;
 pub mod runtime;
 pub mod tokenizer;
 pub mod visual_embed;

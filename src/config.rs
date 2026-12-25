@@ -27,6 +27,10 @@ pub struct CliArgs {
     /// Optional directory to serve Web UI files from disk instead of embedded assets (dev mode)
     #[arg(long)]
     pub dev_web: Option<PathBuf>,
+
+    /// Run live hardware performance auto-calibration (~10s) at startup and persist optimal config for this machine
+    #[arg(long, default_value_t = false)]
+    pub autotune: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +46,7 @@ pub struct AppConfig {
     pub host: String,
     pub port: u16,
     pub dev_web: Option<PathBuf>,
+    pub autotune: bool,
 }
 
 impl AppConfig {
@@ -61,6 +66,7 @@ impl AppConfig {
             host: args.host,
             port: args.port,
             dev_web: args.dev_web,
+            autotune: args.autotune,
         };
         cfg.ensure_dirs()?;
         Ok(cfg)

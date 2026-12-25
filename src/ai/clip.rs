@@ -1,3 +1,5 @@
+use crate::ai::hardware::PerfProfile;
+use crate::ai::pool::SessionPool;
 use crate::ai::tokenizer::SimpleTokenizer;
 use anyhow::{Context, Result};
 use image::DynamicImage;
@@ -10,6 +12,8 @@ use ort::value::Tensor;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use std::path::Path;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Deserialize)]
 struct ClipModelConfig {
@@ -33,8 +37,127 @@ fn default_std() -> [f32; 3] {
     [0.26862954, 0.26130258, 0.27577711]
 }
 
+struct BatchReq {
+    pixels: Vec<f32>, // 3 * sz * sz
+    reply: mpsc::SyncSender<Result<Vec<f32>>>,
+}
+
+enum ImageExecutor {
+    /// Lock-free CPU SessionPool: N concurrent sessions running with tuned `intra_threads`.
+    CpuPool(SessionPool<Session>),
+    /// Dedicated single-queue Fixed-Batch DirectML GPU thread:
+    /// Never changes tensor batch dimension -> 100% immune to DirectML dynamic-shape recompilation stalls!
+    DirectMlBatcher {
+        tx: Mutex<Option<mpsc::Sender<BatchReq>>>,
+        handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    },
+}
+
+impl Drop for ImageExecutor {
+    fn drop(&mut self) {
+        if let ImageExecutor::DirectMlBatcher { tx, handle } = self {
+            // Closing sender terminates the background GPU thread cleanly
+            let _ = tx.lock().take();
+            if let Some(h) = handle.lock().take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+/// Lightweight image-only CLIP handle used during hardware auto-tuning so we never waste
+/// seconds reloading the 270MB text encoder & 32MB tokenizer for every benchmark candidate.
+pub struct ClipImageOnly {
+    image_exec: ImageExecutor,
+    image_size: u32,
+    mean: [f32; 3],
+    std: [f32; 3],
+    image_output_idx: usize,
+}
+
+impl ClipImageOnly {
+    pub fn try_load(
+        env: &Environment,
+        models_root: &Path,
+        clip_dir: &Path,
+        profile: &PerfProfile,
+    ) -> Result<Option<Self>> {
+        let Some(img_path) = find_first_existing(
+            clip_dir,
+            &["image_encoder.onnx", "visual.onnx", "vision_model.onnx", "vision.onnx"],
+        ) else {
+            return Ok(None);
+        };
+
+        let cfg: ClipModelConfig = clip_dir
+            .join("config.json")
+            .exists()
+            .then(|| std::fs::read_to_string(clip_dir.join("config.json")).ok())
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(ClipModelConfig {
+                model_family: String::new(),
+                image_size: default_img_size(),
+                mean: default_mean(),
+                std: default_std(),
+            });
+
+        let use_dml = profile.clip_backend == "directml"
+            && cfg!(target_os = "windows")
+            && models_root.join("DirectML.dll").exists();
+
+        let (image_exec, image_output_idx) = if use_dml {
+            let mut dml_sess = build_session(env, models_root, &img_path, 1, true)?;
+            let out_idx = pick_pooled_output_idx(&dml_sess);
+            let batch_size = profile.clip_batch_size.clamp(1, 8);
+            let sz = cfg.image_size as usize;
+            let (tx, rx) = mpsc::channel::<BatchReq>();
+            let handle = std::thread::Builder::new()
+                .name("lumina-dml-bench".into())
+                .spawn(move || {
+                    run_fixed_batch_gpu_loop(&mut dml_sess, out_idx, sz, batch_size, false, rx);
+                })?;
+            (
+                ImageExecutor::DirectMlBatcher {
+                    tx: Mutex::new(Some(tx)),
+                    handle: Mutex::new(Some(handle)),
+                },
+                out_idx,
+            )
+        } else {
+            let (pool, out_idx) = build_cpu_clip_pool(
+                env,
+                models_root,
+                &img_path,
+                profile.clip_workers,
+                profile.intra_threads,
+            )?;
+            (ImageExecutor::CpuPool(pool), out_idx)
+        };
+
+        Ok(Some(Self {
+            image_exec,
+            image_size: cfg.image_size,
+            mean: cfg.mean,
+            std: cfg.std,
+            image_output_idx,
+        }))
+    }
+
+    pub fn encode_image(&self, img: &DynamicImage) -> Result<Vec<f32>> {
+        encode_with_executor(
+            &self.image_exec,
+            img,
+            self.image_size,
+            self.mean,
+            self.std,
+            self.image_output_idx,
+        )
+    }
+}
+
 pub struct ClipEngine {
-    image_session: Mutex<Session>,
+    image_exec: ImageExecutor,
     text_session: Mutex<Session>,
     tokenizer: SimpleTokenizer,
     image_size: u32,
@@ -43,6 +166,7 @@ pub struct ClipEngine {
     image_output_idx: usize,
     text_output_idx: usize,
     pub is_siglip: bool,
+    pub active_backend: String,
     pub model_name: String,
 }
 
@@ -51,7 +175,7 @@ impl ClipEngine {
         env: &Environment,
         models_root: &Path,
         clip_dir: &Path,
-        threads: usize,
+        profile: &PerfProfile,
     ) -> Result<Option<Self>> {
         let img_path = find_first_existing(
             clip_dir,
@@ -89,26 +213,79 @@ impl ClipEngine {
 
         let tokenizer = SimpleTokenizer::from_file(&tok_path)?;
         let is_siglip = cfg.model_family.to_lowercase().contains("siglip");
-        // Quantized uint8 transformers run fast & cleanly across both pure CPU AVX2 and iGPU systems
-        let image_session = build_session(env, models_root, &img_path, threads, false)?;
-        let text_session = build_session(env, models_root, &txt_path, threads, false)?;
 
-        // Pick `pooler_output` / `image_embeds` / `text_embeds` automatically when model has multiple outputs!
-        let image_output_idx = pick_pooled_output_idx(&image_session);
+        // Text encoder is always lightweight CPU (4T optimal on modern CPUs, avoids DirectML UINT8 stall)
+        let txt_threads = profile.intra_threads.max(2).min(4);
+        let text_session = build_session(env, models_root, &txt_path, txt_threads, false)?;
         let text_output_idx = pick_pooled_output_idx(&text_session);
 
-        let model_name = if !cfg.model_family.is_empty() {
-            format!("{} ({}px)", cfg.model_family, cfg.image_size)
+        // Image encoder: either Fixed-Batch DirectML dedicated worker OR lock-free CPU SessionPool!
+        let use_dml = profile.clip_backend == "directml"
+            && cfg!(target_os = "windows")
+            && models_root.join("DirectML.dll").exists();
+
+        let (image_exec, image_output_idx, active_backend) = if use_dml {
+            match build_session(env, models_root, &img_path, 1, true) {
+                Ok(mut dml_sess) => {
+                    let out_idx = pick_pooled_output_idx(&dml_sess);
+                    let batch_size = profile.clip_batch_size.clamp(1, 8);
+                    let sz = cfg.image_size as usize;
+                    let (tx, rx) = mpsc::channel::<BatchReq>();
+
+                    let handle = std::thread::Builder::new()
+                        .name("lumina-dml-clip".into())
+                        .spawn(move || {
+                            run_fixed_batch_gpu_loop(&mut dml_sess, out_idx, sz, batch_size, true, rx);
+                        })?;
+
+                    (
+                        ImageExecutor::DirectMlBatcher {
+                            tx: Mutex::new(Some(tx)),
+                            handle: Mutex::new(Some(handle)),
+                        },
+                        out_idx,
+                        format!("DirectML iGPU (fixed batch={batch_size})"),
+                    )
+                }
+                Err(e) => {
+                    tracing::warn!("DirectML CLIP load failed ({e}), falling back to CPU pool");
+                    let (pool, out_idx) = build_cpu_clip_pool(
+                        env,
+                        models_root,
+                        &img_path,
+                        profile.clip_workers,
+                        profile.intra_threads,
+                    )?;
+                    (
+                        ImageExecutor::CpuPool(pool),
+                        out_idx,
+                        format!("CPU ({}w x {}T)", profile.clip_workers, profile.intra_threads),
+                    )
+                }
+            }
         } else {
-            img_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("clip")
-                .to_string()
+            let (pool, out_idx) = build_cpu_clip_pool(
+                env,
+                models_root,
+                &img_path,
+                profile.clip_workers,
+                profile.intra_threads,
+            )?;
+            (
+                ImageExecutor::CpuPool(pool),
+                out_idx,
+                format!("CPU ({}w x {}T)", profile.clip_workers, profile.intra_threads),
+            )
+        };
+
+        let model_name = if !cfg.model_family.is_empty() {
+            format!("{} ({}px · {})", cfg.model_family, cfg.image_size, active_backend)
+        } else {
+            format!("clip ({active_backend})")
         };
 
         Ok(Some(Self {
-            image_session: Mutex::new(image_session),
+            image_exec,
             text_session: Mutex::new(text_session),
             tokenizer,
             image_size: cfg.image_size,
@@ -117,37 +294,20 @@ impl ClipEngine {
             image_output_idx,
             text_output_idx,
             is_siglip,
+            active_backend,
             model_name,
         }))
     }
 
     pub fn encode_image(&self, img: &DynamicImage) -> Result<Vec<f32>> {
-        let sz = self.image_size;
-        let resized = img
-            .resize_exact(sz, sz, image::imageops::FilterType::Triangle)
-            .to_rgb8();
-
-        let mut arr = Array4::<f32>::zeros((1, 3, sz as usize, sz as usize));
-        for y in 0..sz as usize {
-            for x in 0..sz as usize {
-                let p = resized.get_pixel(x as u32, y as u32);
-                for c in 0..3 {
-                    arr[[0, c, y, x]] = (p[c] as f32 / 255.0 - self.mean[c]) / self.std[c];
-                }
-            }
-        }
-
-        let input_tensor = Tensor::from_array(arr)?;
-        let mut sess = self.image_session.lock();
-        let input_name = sess
-            .inputs()
-            .first()
-            .map(|i| i.name().to_string())
-            .unwrap_or_else(|| "pixel_values".to_string());
-
-        let outputs = sess.run(vec![(input_name, input_tensor.into_dyn())])?;
-        let (_, data) = outputs[self.image_output_idx].try_extract_tensor::<f32>()?;
-        Ok(l2_normalize(data))
+        encode_with_executor(
+            &self.image_exec,
+            img,
+            self.image_size,
+            self.mean,
+            self.std,
+            self.image_output_idx,
+        )
     }
 
     pub fn encode_text(&self, text: &str) -> Result<Vec<f32>> {
@@ -215,6 +375,174 @@ impl ClipEngine {
     }
 }
 
+fn encode_with_executor(
+    exec: &ImageExecutor,
+    img: &DynamicImage,
+    image_size: u32,
+    mean: [f32; 3],
+    std: [f32; 3],
+    image_output_idx: usize,
+) -> Result<Vec<f32>> {
+    let sz = image_size as usize;
+    let pixels = preprocess_image_chw(img, image_size, mean, std);
+
+    match exec {
+        ImageExecutor::CpuPool(pool) => {
+            let arr = Array4::from_shape_vec((1, 3, sz, sz), pixels)?;
+            let input_tensor = Tensor::from_array(arr)?;
+            let mut sess = pool.acquire();
+            let input_name = sess
+                .inputs()
+                .first()
+                .map(|i| i.name().to_string())
+                .unwrap_or_else(|| "pixel_values".to_string());
+            let outputs = sess.run(vec![(input_name, input_tensor.into_dyn())])?;
+            let (_, data) = outputs[image_output_idx].try_extract_tensor::<f32>()?;
+            Ok(l2_normalize(data))
+        }
+        ImageExecutor::DirectMlBatcher { tx, .. } => {
+            let sender = tx
+                .lock()
+                .clone()
+                .context("DirectML batcher channel closed")?;
+            let (rtx, rrx) = mpsc::sync_channel(1);
+            sender
+                .send(BatchReq { pixels, reply: rtx })
+                .map_err(|_| anyhow::anyhow!("DirectML batcher thread exited"))?;
+            rrx.recv()
+                .map_err(|_| anyhow::anyhow!("DirectML batcher dropped reply"))?
+        }
+    }
+}
+
+/// Dedicated DirectML Micro-Batching loop:
+/// Collects up to `batch_size` images (waiting up to 35ms for peers), pads any partial batch
+/// to the EXACT fixed `[batch_size, 3, sz, sz]` shape, executes once on GPU, and replies!
+fn run_fixed_batch_gpu_loop(
+    sess: &mut Session,
+    out_idx: usize,
+    sz: usize,
+    batch_size: usize,
+    prewarm: bool,
+    rx: mpsc::Receiver<BatchReq>,
+) {
+    let input_name = sess
+        .inputs()
+        .first()
+        .map(|i| i.name().to_string())
+        .unwrap_or_else(|| "pixel_values".to_string());
+    let stride = 3 * sz * sz;
+
+    // Pre-compile fixed-shape DirectML shaders silently in the background right after server start
+    if prewarm {
+        if let Ok(arr) = Array4::<f32>::from_shape_vec((batch_size, 3, sz, sz), vec![0.0f32; batch_size * stride]) {
+            if let Ok(tensor) = Tensor::from_array(arr) {
+                let t0 = Instant::now();
+                if sess.run(vec![(input_name.clone(), tensor.into_dyn())]).is_ok() {
+                    tracing::info!(
+                        "DirectML CLIP GPU shaders pre-warmed (fixed batch={batch_size}) in {:.2}s",
+                        t0.elapsed().as_secs_f64()
+                    );
+                }
+            }
+        }
+    }
+
+    while let Ok(first) = rx.recv() {
+        let mut batch = Vec::with_capacity(batch_size);
+        batch.push(first);
+
+        if batch_size > 1 {
+            let deadline = Instant::now() + Duration::from_millis(35);
+            while batch.len() < batch_size {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(rem) {
+                    Ok(req) => batch.push(req),
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
+
+        // Always allocate EXACT fixed `[batch_size, 3, sz, sz]` so DirectML never recompiles!
+        let mut flat = vec![0.0f32; batch_size * stride];
+        for (bi, req) in batch.iter().enumerate() {
+            if req.pixels.len() == stride {
+                flat[bi * stride..(bi + 1) * stride].copy_from_slice(&req.pixels);
+            }
+        }
+
+        let res = Array4::from_shape_vec((batch_size, 3, sz, sz), flat)
+            .map_err(anyhow::Error::from)
+            .and_then(|arr| {
+                let tensor = Tensor::from_array(arr)?;
+                let outputs = sess.run(vec![(input_name.clone(), tensor.into_dyn())])?;
+                let (_, data) = outputs[out_idx].try_extract_tensor::<f32>()?;
+                let dim = data.len() / batch_size.max(1);
+                if dim == 0 {
+                    anyhow::bail!("Empty output tensor from DirectML CLIP");
+                }
+                let mut vecs = Vec::with_capacity(batch.len());
+                for bi in 0..batch.len() {
+                    vecs.push(l2_normalize(&data[bi * dim..(bi + 1) * dim]));
+                }
+                Ok(vecs)
+            });
+
+        match res {
+            Ok(vecs) => {
+                for (req, vec) in batch.into_iter().zip(vecs.into_iter()) {
+                    let _ = req.reply.send(Ok(vec));
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                for req in batch {
+                    let _ = req.reply.send(Err(anyhow::anyhow!("{msg}")));
+                }
+            }
+        }
+    }
+}
+
+fn build_cpu_clip_pool(
+    env: &Environment,
+    models_root: &Path,
+    img_path: &Path,
+    workers: usize,
+    intra_threads: usize,
+) -> Result<(SessionPool<Session>, usize)> {
+    let count = workers.clamp(1, 8);
+    let mut sessions = Vec::with_capacity(count);
+    for _ in 0..count {
+        sessions.push(build_session(env, models_root, img_path, intra_threads, false)?);
+    }
+    let out_idx = pick_pooled_output_idx(&sessions[0]);
+    Ok((SessionPool::new(sessions), out_idx))
+}
+
+fn preprocess_image_chw(img: &DynamicImage, sz: u32, mean: [f32; 3], std: [f32; 3]) -> Vec<f32> {
+    let resized = img
+        .resize_exact(sz, sz, image::imageops::FilterType::Triangle)
+        .to_rgb8();
+    let s = sz as usize;
+    let plane = s * s;
+    let mut out = vec![0.0f32; 3 * plane];
+    for y in 0..s {
+        for x in 0..s {
+            let p = resized.get_pixel(x as u32, y as u32);
+            let idx = y * s + x;
+            out[idx] = (p[0] as f32 / 255.0 - mean[0]) / std[0];
+            out[plane + idx] = (p[1] as f32 / 255.0 - mean[1]) / std[1];
+            out[2 * plane + idx] = (p[2] as f32 / 255.0 - mean[2]) / std[2];
+        }
+    }
+    out
+}
+
 fn pick_pooled_output_idx(sess: &Session) -> usize {
     let outs = sess.outputs();
     for (idx, o) in outs.iter().enumerate() {
@@ -244,10 +572,10 @@ pub fn build_session(
             eps.push(ep::OpenVINO::default().build());
         }
         if allow_directml && models_root.join("DirectML.dll").exists() {
-            eps.push(ep::DirectML::default().build());
+            eps.push(ep::DirectML::default().with_device_id(0).build());
         }
     }
-    let _ = (models_root, allow_directml);
+    let _ = models_root;
     eps.push(ep::CPU::default().build());
 
     let mut builder = Session::builder(env)
@@ -255,7 +583,18 @@ pub fn build_session(
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|e| anyhow::anyhow!("Opt level failed: {e}"))?
         .with_intra_threads(threads.max(1))
-        .map_err(|e| anyhow::anyhow!("Threads config failed: {e}"))?
+        .map_err(|e| anyhow::anyhow!("Threads config failed: {e}"))?;
+
+    if allow_directml {
+        // Microsoft DirectML best practices: disable memory pattern & parallel execution
+        builder = builder
+            .with_memory_pattern(false)
+            .map_err(|e| anyhow::anyhow!("Mem pattern config failed: {e}"))?
+            .with_parallel_execution(false)
+            .map_err(|e| anyhow::anyhow!("Parallel exec config failed: {e}"))?;
+    }
+
+    let mut builder = builder
         .with_execution_providers(eps)
         .map_err(|e| anyhow::anyhow!("EP config failed: {e}"))?;
     let sess = builder

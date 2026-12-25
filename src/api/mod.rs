@@ -70,6 +70,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/system/throttle", post(system::set_throttle))
         .route("/system/reload-models", post(system::reload_models))
         .route("/system/reindex", post(system::trigger_reindex))
+        .route("/system/perf", post(system::update_perf))
+        .route("/system/perf/reset", post(system::reset_perf))
+        .route("/system/autotune", post(system::run_autotune_api))
         .route("/events", get(system::sse_events));
 
     Router::new()

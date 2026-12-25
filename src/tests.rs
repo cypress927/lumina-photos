@@ -1,3 +1,4 @@
+use crate::ai::hardware::{detect_hardware, HardwareInfo, PerfProfile};
 use crate::ai::visual_embed::compute_visual_embedding;
 use crate::media::video::parse_iso6709_gps;
 use crate::search::fulltext::{FullTextDocument, FullTextIndex};
@@ -214,6 +215,68 @@ fn test_visual_embedding_similarity_and_sqlite_buckets() {
     let buckets = db.get_time_buckets(false, None, false, None, None).unwrap();
     assert_eq!(buckets.len(), 1);
     assert_eq!(buckets[0].count, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_hardware_detection_and_perf_profile_bounds() {
+    let dir = temp_test_dir("hw");
+    let hw = detect_hardware(&dir);
+    assert_eq!(hw.machine_id.len(), 16);
+    assert!(hw.logical_cores >= 1);
+    assert!(hw.total_ram_mb >= 1024);
+
+    // Low-spec NAS simulation (4 cores, 4GB RAM, no DirectML)
+    let nas_hw = HardwareInfo {
+        machine_id: "nas0000000000001".into(),
+        os: "linux".into(),
+        cpu_name: "Intel N100".into(),
+        logical_cores: 4,
+        total_ram_mb: 4096,
+        gpus: vec![],
+        directml_dll_present: false,
+    };
+    let nas_prof = PerfProfile::heuristic(&nas_hw);
+    assert_eq!(nas_prof.clip_backend, "cpu");
+    assert_eq!(nas_prof.intra_threads, 1);
+    assert!(nas_prof.clip_workers <= 3);
+    assert!(nas_prof.turbo_workers() <= 4);
+
+    // Over-provisioned manual input gets safely clamped & DirectML rejected when DLL absent
+    let bad = PerfProfile {
+        source: "manual".into(),
+        clip_backend: "directml".into(),
+        clip_batch_size: 99,
+        clip_workers: 64,
+        cpu_workers: 64,
+        intra_threads: 32,
+        vector_threads: 128,
+        measured_tps: None,
+        notes: None,
+    }
+    .sanitized(&nas_hw);
+    assert_eq!(bad.clip_backend, "cpu");
+    assert_eq!(bad.clip_batch_size, 8);
+    assert!(bad.clip_workers <= 4);
+    assert!(bad.cpu_workers <= 4);
+    assert!(bad.intra_threads <= 4);
+    assert!(bad.vector_threads <= 4);
+
+    // High-spec workstation with DirectML (16 cores, 32GB RAM)
+    let ws_hw = HardwareInfo {
+        machine_id: "ws00000000000002".into(),
+        os: "windows".into(),
+        cpu_name: "Core i7".into(),
+        logical_cores: 16,
+        total_ram_mb: 32768,
+        gpus: vec!["Intel Iris Xe".into()],
+        directml_dll_present: true,
+    };
+    let ws_prof = PerfProfile::heuristic(&ws_hw);
+    assert_eq!(ws_prof.intra_threads, 2);
+    assert_eq!(ws_prof.clip_batch_size, 4);
+    assert!(ws_prof.clip_workers >= 4 && ws_prof.clip_workers <= 6);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

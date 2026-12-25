@@ -166,6 +166,15 @@ export const api = {
     });
   },
   reloadModels() { return request('/api/system/reload-models', { method: 'POST' }); },
+  updatePerf(payload) {
+    return request('/api/system/perf', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+  resetPerf() { return request('/api/system/perf/reset', { method: 'POST' }); },
+  runAutotune() { return request('/api/system/autotune', { method: 'POST' }); },
   triggerReindex(target) {
     return request('/api/system/reindex', {
       method: 'POST',
