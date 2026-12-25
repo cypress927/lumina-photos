@@ -49,6 +49,8 @@ pub struct SearchHit {
     pub item: TimelineItem,
     pub score: f32,
     pub match_reasons: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_timestamp_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +74,7 @@ impl SearchEngine {
         db: &Database,
         fulltext: &FullTextIndex,
         clip_vectors: &VectorIndex,
+        video_clip_vectors: &VectorIndex,
         geo: &OfflineGeocoder,
         ai: &AiManager,
         req: &SearchRequest,
@@ -133,6 +136,7 @@ impl SearchEngine {
                     item,
                     score: 1.0,
                     match_reasons: vec!["筛选匹配".to_string()],
+                    matched_timestamp_ms: None,
                 })
                 .collect();
 
@@ -148,6 +152,7 @@ impl SearchEngine {
         // Case B: Hybrid Search (Full-Text BM25 + CLIP Semantic Vector Search -> RRF Fusion)
         let mut rrf_scores: HashMap<u64, f32> = HashMap::new();
         let mut reasons: HashMap<u64, Vec<String>> = HashMap::new();
+        let mut matched_timestamps: HashMap<u64, i64> = HashMap::new();
         let mut fulltext_matched_ids: HashSet<u64> = HashSet::new();
         const RRF_K: f32 = 45.0;
 
@@ -166,7 +171,15 @@ impl SearchEngine {
                     }
                     fulltext_matched_ids.insert(id);
                     *rrf_scores.entry(id).or_default() += 1.5 / (RRF_K + rank as f32 + 1.0);
-                    reasons.entry(id).or_default().push("图内文字(OCR)".into());
+                    if let Ok(Some(ts)) = db.find_ocr_matching_video_timestamp(id as i64, ocr_q) {
+                        matched_timestamps.entry(id).or_insert(ts);
+                        reasons
+                            .entry(id)
+                            .or_default()
+                            .push(format!("视频文字 {}", fmt_ts(ts)));
+                    } else {
+                        reasons.entry(id).or_default().push("图内文字(OCR)".into());
+                    }
                 }
             }
         }
@@ -184,6 +197,13 @@ impl SearchEngine {
                     }
                     fulltext_matched_ids.insert(id);
                     *rrf_scores.entry(id).or_default() += 1.35 / (RRF_K + rank as f32 + 1.0);
+                    if !matched_timestamps.contains_key(&id) {
+                        if let Ok(Some(ts)) =
+                            db.find_ocr_matching_video_timestamp(id as i64, &parsed.fulltext_text)
+                        {
+                            matched_timestamps.insert(id, ts);
+                        }
+                    }
                     let r = reasons.entry(id).or_default();
                     if !r.iter().any(|s| s == "文字/标签/地点") {
                         r.push("文字/标签/地点".into());
@@ -192,64 +212,116 @@ impl SearchEngine {
             }
         }
 
-        // Branch 2: Semantic Multimodal Vector Search (ONNX SigLIP 2 / CLIP)
+        // Branch 2: Semantic Multimodal Vector Search across BOTH Photos (`clip.lvec`) & Video Keyframes (`video_clip.lvec`)
         let mut semantic_used = false;
-        if !parsed.semantic_text.is_empty() && !clip_vectors.is_empty() {
+        if !parsed.semantic_text.is_empty()
+            && (!clip_vectors.is_empty() || !video_clip_vectors.is_empty())
+        {
             if let Ok(Some(text_vec)) = ai.encode_text(&parsed.semantic_text) {
                 semantic_used = true;
                 let is_siglip = ai.is_siglip();
-                // SigLIP 2 uses sigmoid loss with cosine range ~0.04..0.22 for matches; classic CLIP ~0.16..0.38
                 let base_min = if is_siglip { 0.04 } else { 0.16 };
-                let mut vec_hits = clip_vectors.search(
-                    &text_vec,
-                    (limit + offset + 300).min(1500),
-                    allowed_bitmap.as_ref(),
-                    base_min,
-                );
+                let top_k = (limit + offset + 300).min(1500);
 
-                // Dampen dense-OCR documents/screenshots that had ZERO text match with the query
-                // (prevents multilingual ViT typographic script bias from polluting scene searches!)
-                if !vec_hits.is_empty() {
-                    let cand_ids: Vec<u64> = vec_hits.iter().map(|m| m.id).collect();
-                    if let Ok(dense_ocr) = db.find_dense_ocr_subset(&cand_ids, 20) {
-                        if !dense_ocr.is_empty() {
-                            for m in &mut vec_hits {
-                                if dense_ocr.contains(&m.id) && !fulltext_matched_ids.contains(&m.id) {
-                                    m.score *= 0.72;
+                // Merge best score per photo_id across photo embeddings & video keyframe embeddings
+                let mut best_by_photo: HashMap<u64, (f32, Option<i64>)> = HashMap::new();
+
+                if !clip_vectors.is_empty() {
+                    for m in clip_vectors.search(&text_vec, top_k, allowed_bitmap.as_ref(), base_min) {
+                        best_by_photo.insert(m.id, (m.score, None));
+                    }
+                }
+
+                if !video_clip_vectors.is_empty() {
+                    let frame_hits = video_clip_vectors.search(&text_vec, top_k, None, base_min);
+                    if !frame_hits.is_empty() {
+                        let fids: Vec<u64> = frame_hits.iter().map(|m| m.id).collect();
+                        if let Ok(fmap) = db.map_video_frames_to_photos(&fids) {
+                            for m in frame_hits {
+                                let Some(&(pid, ts_ms, frame_dense_ocr)) = fmap.get(&m.id) else {
+                                    continue;
+                                };
+                                let pid_u64 = pid as u64;
+                                if let Some(ref bm) = allowed_bitmap {
+                                    if !bm.contains(pid_u64 as u32) {
+                                        continue;
+                                    }
+                                }
+                                let mut adj_score = m.score;
+                                if frame_dense_ocr && !fulltext_matched_ids.contains(&pid_u64) {
+                                    adj_score *= 0.72;
+                                }
+                                let entry = best_by_photo
+                                    .entry(pid_u64)
+                                    .or_insert((f32::NEG_INFINITY, None));
+                                // Prefer higher-scoring keyframe (or record timestamp if score ties poster frame!)
+                                if adj_score > entry.0
+                                    || (entry.1.is_none() && (adj_score - entry.0).abs() < 1e-4)
+                                {
+                                    *entry = (adj_score, Some(ts_ms));
                                 }
                             }
-                            vec_hits.sort_unstable_by(|a, b| {
-                                b.score
-                                    .partial_cmp(&a.score)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            });
                         }
                     }
                 }
 
-                let top_score = vec_hits.first().map(|m| m.score).unwrap_or(0.0);
-                // Keep only genuinely relevant semantic matches relative to the best hit
+                let mut vec_hits: Vec<(u64, f32, Option<i64>)> = best_by_photo
+                    .into_iter()
+                    .map(|(id, (sc, ts))| (id, sc, ts))
+                    .collect();
+
+                // Dampen dense-OCR documents/screenshots that had ZERO text match with the query
+                if !vec_hits.is_empty() {
+                    let cand_ids: Vec<u64> = vec_hits.iter().map(|x| x.0).collect();
+                    if let Ok(dense_ocr) = db.find_dense_ocr_subset(&cand_ids, 20) {
+                        if !dense_ocr.is_empty() {
+                            for entry in &mut vec_hits {
+                                // Only dampen static images (videos with OCR in 1 scene shouldn't penalize other scenes!)
+                                if entry.2.is_none()
+                                    && dense_ocr.contains(&entry.0)
+                                    && !fulltext_matched_ids.contains(&entry.0)
+                                {
+                                    entry.1 *= 0.72;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                vec_hits.sort_unstable_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+
+                let top_score = vec_hits.first().map(|m| m.1).unwrap_or(0.0);
                 let dynamic_floor = if is_siglip {
                     (top_score * 0.62).max(base_min)
                 } else {
                     (top_score * 0.72).max(base_min)
                 };
-                for (rank, m) in vec_hits.into_iter().enumerate() {
-                    if m.score < dynamic_floor || excluded_ids.contains(&m.id) {
+                for (rank, (id, score, ts_opt)) in vec_hits.into_iter().enumerate() {
+                    if score < dynamic_floor || excluded_ids.contains(&id) {
                         continue;
                     }
-                    let contribution = (1.6 / (RRF_K + rank as f32 + 1.0)) + m.score * 0.12;
-                    *rrf_scores.entry(m.id).or_default() += contribution;
+                    let contribution = (1.6 / (RRF_K + rank as f32 + 1.0)) + score * 0.12;
+                    *rrf_scores.entry(id).or_default() += contribution;
                     let display_pct = if is_siglip {
-                        // Calibrate SigLIP 2 cosine [0.04..0.18] -> intuitive [55%..99%]
-                        ((m.score - 0.03) / 0.15 * 45.0 + 54.0).clamp(50.0, 99.0)
+                        ((score - 0.03) / 0.15 * 45.0 + 54.0).clamp(50.0, 99.0)
                     } else {
-                        (m.score * 100.0).clamp(0.0, 99.0)
+                        (score * 100.0).clamp(0.0, 99.0)
                     };
-                    reasons
-                        .entry(m.id)
-                        .or_default()
-                        .push(format!("AI语义 {:.0}%", display_pct));
+                    if let Some(ts) = ts_opt {
+                        matched_timestamps.entry(id).or_insert(ts);
+                        reasons
+                            .entry(id)
+                            .or_default()
+                            .push(format!("AI语义 {:.0}% · {}", display_pct, fmt_ts(ts)));
+                    } else {
+                        reasons
+                            .entry(id)
+                            .or_default()
+                            .push(format!("AI语义 {:.0}%", display_pct));
+                    }
                 }
             }
         }
@@ -270,10 +342,12 @@ impl SearchEngine {
             .map(|item| {
                 let sc = score_map.get(&item.id).copied().unwrap_or(0.0);
                 let rs = reasons.remove(&(item.id as u64)).unwrap_or_default();
+                let ts = matched_timestamps.remove(&(item.id as u64));
                 SearchHit {
                     item,
                     score: sc,
                     match_reasons: rs,
+                    matched_timestamp_ms: ts,
                 }
             })
             .collect();
@@ -403,4 +477,9 @@ impl SearchEngine {
         fulltext.upsert(&doc, commit)?;
         Ok(())
     }
+}
+
+fn fmt_ts(ms: i64) -> String {
+    let sec = (ms.max(0) / 1000) as u64;
+    format!("{:02}:{:02}", sec / 60, sec % 60)
 }

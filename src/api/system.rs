@@ -47,6 +47,7 @@ pub async fn get_status(
         + state.preview_pack.total_bytes()
         + state.face_pack.total_bytes();
     let vectors_bytes = state.clip_vectors.disk_bytes()
+        + state.video_clip_vectors.disk_bytes()
         + state.visual_vectors.disk_bytes()
         + state.face_vectors.disk_bytes();
     let db_bytes = std::fs::metadata(&state.cfg.db_path)

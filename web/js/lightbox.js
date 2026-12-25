@@ -1,4 +1,4 @@
-import { api, escapeHtml, formatBytes, formatDateTime, toast } from './api.js';
+import { api, escapeHtml, formatBytes, formatDateTime, formatDuration, toast } from './api.js';
 
 export class Lightbox {
   constructor({ onMutated, onFindSimilar, onFilterPerson, onFilterTag }) {
@@ -84,9 +84,23 @@ export class Lightbox {
     this.favBtn.style.color = item.fav ? '#ff5b77' : '';
     this.dlBtn.href = `/api/photos/${item.id}/original`;
 
-    // Render media immediately
+    // Render media immediately (auto-seek to exact matched timestamp for video search hits!)
     if (item.mt === 'video') {
-      this.mediaWrap.innerHTML = `<video controls autoplay playsinline src="/api/photos/${item.id}/original"></video>`;
+      this.mediaWrap.innerHTML = `<video id="lb-video-el" controls autoplay playsinline src="/api/photos/${item.id}/original"></video>`;
+      const vid = this.mediaWrap.querySelector('#lb-video-el');
+      if (vid && item.matched_timestamp_ms != null && item.matched_timestamp_ms > 0) {
+        const targetSec = item.matched_timestamp_ms / 1000;
+        vid.addEventListener(
+          'loadedmetadata',
+          () => {
+            if (targetSec < (vid.duration || Infinity)) {
+              vid.currentTime = targetSec;
+              toast(`已精准定位至命中画面 ${formatDuration(item.matched_timestamp_ms)}`);
+            }
+          },
+          { once: true }
+        );
+      }
     } else {
       const src = this.showOriginal ? `/api/photos/${item.id}/original` : `/api/photos/${item.id}/preview`;
       this.mediaWrap.innerHTML = `<img src="${src}" alt="" />`;
@@ -196,6 +210,23 @@ export class Lightbox {
           </div>`
         : '';
 
+    const videoFramesHtml =
+      d.video_frames?.length > 0
+        ? `<div class="lb-section">
+            <div class="lb-section-title">视频关键帧时间轴 (${d.video_frames.length} 帧 · 点击跳转)</div>
+            <div class="kf-grid">
+              ${d.video_frames
+                .map(
+                  (kf) => `<div class="kf-card" data-seek-ms="${kf.timestamp_ms}" title="点击跳转至 ${escapeHtml(formatDuration(kf.timestamp_ms))}">
+                    <img src="/api/video-frames/${kf.id}/thumb" loading="lazy" alt="" />
+                    <span class="kf-ts">${escapeHtml(formatDuration(kf.timestamp_ms) || '0:00')}</span>
+                  </div>`
+                )
+                .join('')}
+            </div>
+          </div>`
+        : '';
+
     this.detailsEl.innerHTML = `
       <div class="lb-section">
         <div class="lb-section-title">照片信息与 EXIF</div>
@@ -203,11 +234,23 @@ export class Lightbox {
           ${exifRows.map(([k, v]) => `<div class="kv-row"><span>${escapeHtml(k)}</span><span>${escapeHtml(v)}</span></div>`).join('')}
         </div>
       </div>
+      ${videoFramesHtml}
       ${facesHtml}
       ${ocrHtml}
       ${tagsHtml}
       ${origToggleHtml}
     `;
+
+    this.detailsEl.querySelectorAll('[data-seek-ms]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const ms = Number(el.dataset.seekMs);
+        const vid = this.mediaWrap.querySelector('#lb-video-el');
+        if (vid) {
+          vid.currentTime = ms / 1000;
+          vid.play?.().catch(() => {});
+        }
+      });
+    });
 
     this.detailsEl.querySelector('#lb-copy-ocr')?.addEventListener('click', () => {
       navigator.clipboard?.writeText(d.ocr_text || '');

@@ -385,6 +385,11 @@ button, input, select { font-family: inherit; color: inherit; }
 .tag-pill button { border: none; background: transparent; color: inherit; cursor: pointer; }
 .inline-add { display: flex; gap: 6px; }
 .inline-add input { flex: 1; height: 30px; padding: 0 9px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.15); background: #0c0e13; color: #fff; font-size: 12.5px; }
+.kf-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; max-height: 220px; overflow-y: auto; }
+.kf-card { position: relative; border-radius: 6px; overflow: hidden; cursor: pointer; aspect-ratio: 16/10; background: #0c0e13; border: 1px solid rgba(255,255,255,0.12); }
+.kf-card:hover { border-color: var(--accent); }
+.kf-card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.kf-ts { position: absolute; right: 4px; bottom: 3px; font-size: 10px; padding: 1px 4px; border-radius: 4px; background: rgba(0,0,0,0.72); color: #fff; }
 
 /* Modal & Toast */
 .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.65); z-index: 180; display: grid; place-items: center; padding: 20px; }

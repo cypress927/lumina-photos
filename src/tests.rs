@@ -1,4 +1,5 @@
 use crate::ai::visual_embed::compute_visual_embedding;
+use crate::media::video::parse_iso6709_gps;
 use crate::search::fulltext::{FullTextDocument, FullTextIndex};
 use crate::search::geo::OfflineGeocoder;
 use crate::search::query_parser::parse_query;
@@ -125,6 +126,12 @@ fn test_offline_geocoder_and_query_parser() {
     assert_eq!(bj.city, "北京");
     let tk = geo.reverse(35.68, 139.65).expect("Tokyo should match");
     assert_eq!(tk.city, "东京");
+
+    // Verify ISO 6709 MP4/MOV mobile video GPS parser
+    let (vlat, vlon) = parse_iso6709_gps("+35.6762+139.6503+040.000/").expect("ISO6709 Tokyo");
+    assert!((vlat - 35.6762).abs() < 1e-4 && (vlon - 139.6503).abs() < 1e-4);
+    let (slat, slon) = parse_iso6709_gps("-33.8688+151.2093/").expect("ISO6709 Sydney");
+    assert!((slat + 33.8688).abs() < 1e-4 && (slon - 151.2093).abs() < 1e-4);
 
     let people = vec![(1, "小明".to_string()), (2, "小红".to_string())];
     let parsed = parse_query(

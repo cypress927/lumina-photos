@@ -164,10 +164,17 @@ pub async fn empty_trash(
         .db
         .empty_trash()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let vf_ids = state
+        .db
+        .list_video_frame_ids_for_photos(&ids)
+        .unwrap_or_default();
     for id in &ids {
         let _ = state.fulltext.delete(*id as u64);
         let _ = state.clip_vectors.remove(*id as u64);
         let _ = state.visual_vectors.remove(*id as u64);
+    }
+    for vfid in vf_ids {
+        let _ = state.video_clip_vectors.remove(vfid as u64);
     }
     for rel in &paths {
         let _ = std::fs::remove_file(state.cfg.resolve_original_path(rel));

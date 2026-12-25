@@ -89,6 +89,23 @@ pub fn process_media_file(
 
     if media_type == "video" {
         let vmeta = parse_mp4_meta(path);
+        let video_taken_at = vmeta
+            .creation_time_ms
+            .or(exif.taken_at_ms)
+            .unwrap_or(fallback_ts);
+        let mut video_exif = exif;
+        if video_exif.gps_lat.is_none() && vmeta.gps_lat.is_some() {
+            video_exif.gps_lat = vmeta.gps_lat;
+            video_exif.gps_lon = vmeta.gps_lon;
+        }
+        let (v_country, v_admin1, v_city, v_loc) = match (video_exif.gps_lat, video_exif.gps_lon) {
+            (Some(lat), Some(lon)) => match geocoder.reverse(lat, lon) {
+                Some(g) => (Some(g.country), Some(g.admin1), Some(g.city), Some(g.display_name)),
+                None => (country, admin1, city, location_name),
+            },
+            _ => (country, admin1, city, location_name),
+        };
+
         let mut width = vmeta.width.max(0);
         let mut height = vmeta.height.max(0);
         let mut thumb_webp = None;
@@ -125,12 +142,12 @@ pub fn process_media_file(
             mime_type,
             width: if width > 0 { width } else { 1280 },
             height: if height > 0 { height } else { 720 },
-            taken_at_ms,
-            exif,
-            country,
-            admin1,
-            city,
-            location_name,
+            taken_at_ms: video_taken_at,
+            exif: video_exif,
+            country: v_country,
+            admin1: v_admin1,
+            city: v_city,
+            location_name: v_loc,
             thumbhash_b64,
             dominant_color,
             thumb_webp,

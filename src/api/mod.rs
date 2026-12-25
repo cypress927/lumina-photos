@@ -44,8 +44,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/photos/batch/metadata", post(photos::batch_update_metadata))
         .route("/photos/batch/tags", post(photos::batch_add_tags))
         .route("/photos/batch/download", post(photos::batch_download_zip))
-        // Faces
+        // Faces & Video Keyframes
         .route("/faces/{id}/thumb", get(photos::get_face_thumb))
+        .route("/video-frames/{id}/thumb", get(photos::get_video_frame_thumb))
         // Search & Discovery
         .route("/search", post(search::hybrid_search))
         .route("/search/suggest", get(search::suggest))

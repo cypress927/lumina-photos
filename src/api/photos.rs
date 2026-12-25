@@ -1,6 +1,6 @@
 use crate::search::engine::SearchEngine;
 use crate::state::AppState;
-use crate::storage::db::{FaceRecord, PhotoRecord, TimeBucket, TimelineItem};
+use crate::storage::db::{FaceRecord, PhotoRecord, TimeBucket, TimelineItem, VideoFrameRecord};
 use crate::storage::pack::PackLocation;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -65,6 +65,7 @@ pub struct PhotoDetailResp {
     pub tags: Vec<String>,
     pub albums: Vec<(i64, String)>,
     pub faces: Vec<FaceRecord>,
+    pub video_frames: Vec<VideoFrameRecord>,
 }
 
 pub async fn get_photo_detail(
@@ -79,11 +80,17 @@ pub async fn get_photo_detail(
     let tags = state.db.get_photo_tags(id).unwrap_or_default();
     let albums = state.db.get_photo_albums(id).unwrap_or_default();
     let faces = state.db.get_photo_faces(id).unwrap_or_default();
+    let video_frames = if photo.media_type == "video" {
+        state.db.get_video_frames(id).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     Ok(Json(PhotoDetailResp {
         photo,
         tags,
         albums,
         faces,
+        video_frames,
     }))
 }
 
@@ -175,6 +182,40 @@ pub async fn get_face_thumb(
         return Err(StatusCode::NOT_FOUND);
     };
     let pack = Arc::clone(&state.face_pack);
+    let data = tokio::task::spawn_blocking(move || {
+        pack.read(PackLocation {
+            pack_id: pid,
+            offset: off,
+            length: len,
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::NOT_FOUND)?;
+
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/webp")
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .body(Body::from(data))
+        .unwrap())
+}
+
+pub async fn get_video_frame_thumb(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Response, StatusCode> {
+    let frame = state
+        .db
+        .get_video_frame(id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let (Some(pid), Some(off), Some(len)) =
+        (frame.thumb_pack_id, frame.thumb_offset, frame.thumb_len)
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let pack = Arc::clone(&state.thumb_pack);
     let data = tokio::task::spawn_blocking(move || {
         pack.read(PackLocation {
             pack_id: pid,
@@ -336,6 +377,10 @@ pub async fn batch_permanent_delete(
     State(state): State<Arc<AppState>>,
     Json(req): Json<BatchIdsReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let vf_ids = state
+        .db
+        .list_video_frame_ids_for_photos(&req.ids)
+        .unwrap_or_default();
     let paths = state
         .db
         .permanently_delete(&req.ids)
@@ -344,6 +389,9 @@ pub async fn batch_permanent_delete(
         let _ = state.fulltext.delete(id as u64);
         let _ = state.clip_vectors.remove(id as u64);
         let _ = state.visual_vectors.remove(id as u64);
+    }
+    for vfid in vf_ids {
+        let _ = state.video_clip_vectors.remove(vfid as u64);
     }
     for rel in &paths {
         let _ = std::fs::remove_file(state.cfg.resolve_original_path(rel));

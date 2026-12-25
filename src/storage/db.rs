@@ -159,6 +159,17 @@ pub struct FaceRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoFrameRecord {
+    pub id: i64,
+    pub photo_id: i64,
+    pub timestamp_ms: i64,
+    pub ocr_text: Option<String>,
+    pub thumb_pack_id: Option<u32>,
+    pub thumb_offset: Option<u64>,
+    pub thumb_len: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobRecord {
     pub id: i64,
     pub photo_id: i64,
@@ -403,6 +414,17 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_faces_photo ON faces (photo_id);
             CREATE INDEX IF NOT EXISTS idx_faces_person ON faces (person_id, photo_id);
+
+            CREATE TABLE IF NOT EXISTS video_frames (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+                timestamp_ms INTEGER NOT NULL,
+                ocr_text TEXT,
+                thumb_pack_id INTEGER,
+                thumb_offset INTEGER,
+                thumb_len INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_video_frames_photo ON video_frames (photo_id, timestamp_ms);
 
             CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1774,5 +1796,170 @@ impl Database {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    // ---- Video Keyframes ----
+
+    pub fn clear_video_frames(&self, photo_id: i64) -> Result<Vec<i64>> {
+        let conn = self.writer.lock();
+        let mut stmt = conn.prepare("SELECT id FROM video_frames WHERE photo_id = ?1")?;
+        let ids: Vec<i64> = stmt
+            .query_map(params![photo_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        conn.execute("DELETE FROM video_frames WHERE photo_id = ?1", params![photo_id])?;
+        Ok(ids)
+    }
+
+    pub fn insert_video_frame(
+        &self,
+        photo_id: i64,
+        timestamp_ms: i64,
+        ocr_text: Option<&str>,
+        thumb: Option<(u32, u64, u32)>,
+    ) -> Result<i64> {
+        let conn = self.writer.lock();
+        conn.execute(
+            "INSERT INTO video_frames (photo_id, timestamp_ms, ocr_text, thumb_pack_id, thumb_offset, thumb_len)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                photo_id,
+                timestamp_ms,
+                ocr_text,
+                thumb.map(|t| t.0 as i64),
+                thumb.map(|t| t.1 as i64),
+                thumb.map(|t| t.2 as i64),
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn get_video_frames(&self, photo_id: i64) -> Result<Vec<VideoFrameRecord>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, photo_id, timestamp_ms, ocr_text, thumb_pack_id, thumb_offset, thumb_len
+             FROM video_frames WHERE photo_id = ?1 ORDER BY timestamp_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![photo_id], |r| {
+            Ok(VideoFrameRecord {
+                id: r.get(0)?,
+                photo_id: r.get(1)?,
+                timestamp_ms: r.get(2)?,
+                ocr_text: r.get(3)?,
+                thumb_pack_id: r.get::<_, Option<i64>>(4)?.map(|v| v as u32),
+                thumb_offset: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                thumb_len: r.get::<_, Option<i64>>(6)?.map(|v| v as u32),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn get_video_frame(&self, frame_id: i64) -> Result<Option<VideoFrameRecord>> {
+        let conn = self.read_conn();
+        Ok(conn
+            .query_row(
+                "SELECT id, photo_id, timestamp_ms, ocr_text, thumb_pack_id, thumb_offset, thumb_len
+                 FROM video_frames WHERE id = ?1",
+                params![frame_id],
+                |r| {
+                    Ok(VideoFrameRecord {
+                        id: r.get(0)?,
+                        photo_id: r.get(1)?,
+                        timestamp_ms: r.get(2)?,
+                        ocr_text: r.get(3)?,
+                        thumb_pack_id: r.get::<_, Option<i64>>(4)?.map(|v| v as u32),
+                        thumb_offset: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                        thumb_len: r.get::<_, Option<i64>>(6)?.map(|v| v as u32),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Map video_frame IDs -> (photo_id, timestamp_ms, has_dense_ocr) for active non-deleted videos.
+    pub fn map_video_frames_to_photos(
+        &self,
+        frame_ids: &[u64],
+    ) -> Result<std::collections::HashMap<u64, (i64, i64, bool)>> {
+        let mut out = std::collections::HashMap::new();
+        if frame_ids.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.read_conn();
+        for chunk in frame_ids.chunks(400) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT vf.id, vf.photo_id, vf.timestamp_ms, LENGTH(COALESCE(vf.ocr_text, '')) >= 20
+                 FROM video_frames vf
+                 JOIN photos p ON p.id = vf.photo_id AND p.is_deleted = 0
+                 WHERE vf.id IN ({ph})"
+            );
+            let vals: Vec<rusqlite::types::Value> =
+                chunk.iter().map(|&id| (id as i64).into()).collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                ))
+            })?;
+            for r in rows {
+                let (fid, pid, ts, dense_ocr) = r?;
+                out.insert(fid, (pid, ts, dense_ocr));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Find the first video keyframe timestamp whose OCR text contains any query token.
+    pub fn find_ocr_matching_video_timestamp(
+        &self,
+        photo_id: i64,
+        query: &str,
+    ) -> Result<Option<i64>> {
+        let conn = self.read_conn();
+        let terms: Vec<String> = query
+            .split(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if terms.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT timestamp_ms, ocr_text FROM video_frames WHERE photo_id = ?1 AND ocr_text IS NOT NULL ORDER BY timestamp_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![photo_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for r in rows {
+            let (ts, txt) = r?;
+            let lower = txt.to_lowercase();
+            if terms.iter().any(|t| lower.contains(t.as_str())) {
+                return Ok(Some(ts));
+            }
+        }
+        Ok(None)
+    }
+
+    /// List all video_frame IDs belonging to a set of photos (for cleanup on permanent delete).
+    pub fn list_video_frame_ids_for_photos(&self, photo_ids: &[i64]) -> Result<Vec<i64>> {
+        if photo_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.read_conn();
+        let mut out = Vec::new();
+        for chunk in photo_ids.chunks(400) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let sql = format!("SELECT id FROM video_frames WHERE photo_id IN ({ph})");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.get(0))?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
     }
 }

@@ -19,6 +19,7 @@ pub async fn hybrid_search(
             &st.db,
             &st.fulltext,
             &st.clip_vectors,
+            &st.video_clip_vectors,
             &st.geocoder,
             &st.ai,
             &req,
@@ -188,6 +189,7 @@ pub async fn find_similar(
                         if engine_name == "clip" { "语义" } else { "视觉" },
                         (sc * 100.0).clamp(0.0, 99.0)
                     )],
+                    matched_timestamp_ms: None,
                 }
             })
             .collect();
@@ -268,6 +270,7 @@ pub async fn search_by_image(
                     item,
                     score: sc,
                     match_reasons: vec![format!("以图搜图 {:.0}%", (sc * 100.0).clamp(0.0, 99.0))],
+                    matched_timestamp_ms: None,
                 }
             })
             .collect();

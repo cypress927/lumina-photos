@@ -24,6 +24,7 @@ pub struct AppState {
     pub preview_pack: Arc<PackStore>,
     pub face_pack: Arc<PackStore>,
     pub clip_vectors: Arc<VectorIndex>,
+    pub video_clip_vectors: Arc<VectorIndex>,
     pub visual_vectors: Arc<VectorIndex>,
     pub face_vectors: Arc<VectorIndex>,
     pub fulltext: Arc<FullTextIndex>,
@@ -43,6 +44,8 @@ impl AppState {
         let face_pack = Arc::new(PackStore::open(&cfg.packs_dir, "faces")?);
 
         let clip_vectors = Arc::new(VectorIndex::open(cfg.vectors_dir.join("clip.lvec"))?);
+        let video_clip_vectors =
+            Arc::new(VectorIndex::open(cfg.vectors_dir.join("video_clip.lvec"))?);
         let visual_vectors = Arc::new(VectorIndex::open(cfg.vectors_dir.join("visual.lvec"))?);
         let face_vectors = Arc::new(VectorIndex::open(cfg.vectors_dir.join("face.lvec"))?);
 
@@ -65,6 +68,7 @@ impl AppState {
             preview_pack,
             face_pack,
             clip_vectors,
+            video_clip_vectors,
             visual_vectors,
             face_vectors,
             fulltext,

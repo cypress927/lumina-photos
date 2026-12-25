@@ -1,3 +1,4 @@
+use crate::media::video::{extract_video_keyframes, find_ffmpeg};
 use crate::search::engine::SearchEngine;
 use crate::state::AppState;
 use crate::storage::db::{FLAG_CLIP, FLAG_FACE, FLAG_OCR};
@@ -277,6 +278,11 @@ fn run_job(state: &AppState, job: &crate::storage::db::JobRecord) -> anyhow::Res
                 return Ok(());
             }
 
+            // Multi-keyframe AI indexing for videos (deduplicated keyframes -> CLIP + OCR + Face!)
+            if photo.media_type == "video" {
+                return run_video_ai_job(state, &photo, need_clip, need_ocr, need_face);
+            }
+
             // Decode preview from PackStore ONCE (fast WebP ~100KB -> <5ms!)
             let img = if let (Some(pid), Some(off), Some(len)) = (
                 photo.preview_pack_id,
@@ -376,4 +382,149 @@ fn run_job(state: &AppState, job: &crate::storage::db::JobRecord) -> anyhow::Res
         }
         _ => Ok(()),
     }
+}
+
+/// Multi-keyframe video AI pipeline:
+/// Extracts deduplicated visual keyframes via portable FFmpeg input-seek, then runs
+/// SigLIP 2 (per-frame vector in `video_clip.lvec`), RapidOCR (per-frame + aggregated),
+/// and InsightFace (person-deduplicated across frames so one person isn't duplicated 10x!).
+fn run_video_ai_job(
+    state: &AppState,
+    photo: &crate::storage::db::PhotoRecord,
+    need_clip: bool,
+    need_ocr: bool,
+    need_face: bool,
+) -> anyhow::Result<()> {
+    let Some(ffmpeg) = find_ffmpeg(state.cfg.models_root()) else {
+        tracing::debug!("Skipping multi-frame video AI for photo {}: ffmpeg not found", photo.id);
+        return Ok(());
+    };
+    let orig_path = state.cfg.resolve_original_path(&photo.orig_path);
+    if !orig_path.exists() {
+        return Ok(());
+    }
+
+    let keyframes = extract_video_keyframes(&ffmpeg, &orig_path, photo.duration_ms);
+    if keyframes.is_empty() {
+        return Ok(());
+    }
+
+    // Clear previous video frame entries & tombstones cleanly before writing fresh keyframes
+    let old_frame_ids = state.db.clear_video_frames(photo.id)?;
+    for old_fid in old_frame_ids {
+        let _ = state.video_clip_vectors.remove(old_fid as u64);
+    }
+
+    if need_face {
+        let old_face_ids = state.db.clear_faces_for_photo(photo.id)?;
+        for old_fid in old_face_ids {
+            let _ = state.face_vectors.remove(old_fid as u64);
+        }
+    }
+
+    let mut seen_ocr_lines = std::collections::HashSet::new();
+    let mut agg_ocr_lines = Vec::new();
+    let mut seen_people_in_video = std::collections::HashSet::new();
+    let mut stored_poster_clip = false;
+
+    for kf in keyframes {
+        let frame_ocr = if need_ocr {
+            state.ai.run_ocr(&kf.image).ok().flatten().unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        if !frame_ocr.is_empty() {
+            for line in frame_ocr.lines() {
+                let t = line.trim();
+                if !t.is_empty() && seen_ocr_lines.insert(t.to_string()) {
+                    agg_ocr_lines.push(t.to_string());
+                }
+            }
+        }
+
+        let thumb_loc = if let Some(ref webp) = kf.thumb_webp {
+            let loc = state.thumb_pack.append(webp)?;
+            Some((loc.pack_id, loc.offset, loc.length))
+        } else {
+            None
+        };
+
+        let frame_id = state.db.insert_video_frame(
+            photo.id,
+            kf.timestamp_ms,
+            if frame_ocr.is_empty() {
+                None
+            } else {
+                Some(frame_ocr.as_str())
+            },
+            thumb_loc,
+        )?;
+
+        if need_clip {
+            if let Ok(Some(vec)) = state.ai.encode_image_clip(&kf.image) {
+                state.video_clip_vectors.upsert(frame_id as u64, &vec)?;
+                if !stored_poster_clip {
+                    state.clip_vectors.upsert(photo.id as u64, &vec)?;
+                    stored_poster_clip = true;
+                }
+            }
+        }
+
+        if need_face {
+            if let Ok(Some(faces)) = state.ai.run_face(&kf.image) {
+                for face in faces {
+                    let nearest = state.face_vectors.search(&face.embedding, 3, None, 0.52);
+                    let person_id = if let Some(hit) = nearest.first() {
+                        match state.db.get_person_id_by_face(hit.id as i64)? {
+                            Some(pid) => pid,
+                            None => state.db.create_person(None)?,
+                        }
+                    } else {
+                        state.db.create_person(None)?
+                    };
+
+                    // Keep one representative face entry per person in this video
+                    if !seen_people_in_video.insert(person_id) {
+                        continue;
+                    }
+
+                    let avatar_loc = if let Some(ref webp) = face.avatar_webp {
+                        let loc = state.face_pack.append(webp)?;
+                        Some((loc.pack_id, loc.offset, loc.length))
+                    } else {
+                        None
+                    };
+                    let fid = state.db.insert_face(
+                        photo.id,
+                        Some(person_id),
+                        face.x,
+                        face.y,
+                        face.w,
+                        face.h,
+                        face.score,
+                        avatar_loc,
+                    )?;
+                    state.face_vectors.upsert(fid as u64, &face.embedding)?;
+                }
+            }
+        }
+    }
+
+    let _ = state.thumb_pack.flush();
+    let _ = state.face_pack.flush();
+
+    if need_clip && stored_poster_clip {
+        state.db.set_photo_index_flag(photo.id, FLAG_CLIP)?;
+    }
+    if need_ocr {
+        let joined = agg_ocr_lines.join("\n");
+        state.db.update_photo_ocr(photo.id, &joined)?;
+    }
+    if need_face {
+        state.db.set_photo_index_flag(photo.id, FLAG_FACE)?;
+    }
+
+    SearchEngine::sync_photo_fulltext(&state.db, &state.fulltext, photo.id, true)?;
+    Ok(())
 }
