@@ -1,0 +1,128 @@
+pub mod organize;
+pub mod photos;
+pub mod search;
+pub mod system;
+pub mod upload;
+
+use crate::state::AppState;
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{header, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post, put};
+use axum::Router;
+use rust_embed::Embed;
+use std::sync::Arc;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::CorsLayer;
+
+#[derive(Embed)]
+#[folder = "web/"]
+struct WebAssets;
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let api = Router::new()
+        // Upload & Ingestion
+        .route("/upload/check", post(upload::check_hashes))
+        .route("/upload/init", post(upload::init_session))
+        .route("/upload/chunk/{upload_id}", put(upload::upload_chunk))
+        .route("/upload/complete/{upload_id}", post(upload::complete_session))
+        .route("/upload/direct", post(upload::direct_upload))
+        // Timeline & Photos
+        .route("/timeline/buckets", get(photos::get_buckets))
+        .route("/timeline/bucket/{month}", get(photos::get_bucket_items))
+        .route("/photos/{id}", get(photos::get_photo_detail))
+        .route("/photos/{id}/thumb", get(photos::get_photo_thumb))
+        .route("/photos/{id}/preview", get(photos::get_photo_preview))
+        .route("/photos/{id}/original", get(photos::get_photo_original))
+        .route("/photos/{id}/similar", get(search::find_similar))
+        .route("/photos/{id}/tags/{tag}", delete(photos::remove_photo_tag))
+        .route("/photos/batch/favorite", post(photos::batch_favorite))
+        .route("/photos/batch/delete", post(photos::batch_soft_delete))
+        .route("/photos/batch/restore", post(photos::batch_restore))
+        .route("/photos/batch/permanent-delete", post(photos::batch_permanent_delete))
+        .route("/photos/batch/metadata", post(photos::batch_update_metadata))
+        .route("/photos/batch/tags", post(photos::batch_add_tags))
+        .route("/photos/batch/download", post(photos::batch_download_zip))
+        // Faces
+        .route("/faces/{id}/thumb", get(photos::get_face_thumb))
+        // Search & Discovery
+        .route("/search", post(search::hybrid_search))
+        .route("/search/suggest", get(search::suggest))
+        .route("/search/by-image", post(search::search_by_image))
+        .route("/search/duplicates", get(search::find_duplicates))
+        .route("/map/clusters", get(search::map_clusters))
+        // Organization
+        .route("/albums", get(organize::list_albums).post(organize::create_album))
+        .route("/albums/{id}", delete(organize::delete_album))
+        .route(
+            "/albums/{id}/photos",
+            post(organize::add_album_photos).delete(organize::remove_album_photos),
+        )
+        .route("/tags", get(organize::list_tags))
+        .route("/people", get(organize::list_people))
+        .route("/people/{id}", patch(organize::rename_person))
+        .route("/people/merge", post(organize::merge_people))
+        .route("/trash/empty", post(organize::empty_trash))
+        // System & Pipeline
+        .route("/system/status", get(system::get_status))
+        .route("/system/throttle", post(system::set_throttle))
+        .route("/system/reload-models", post(system::reload_models))
+        .route("/system/reindex", post(system::trigger_reindex))
+        .route("/events", get(system::sse_events));
+
+    Router::new()
+        .nest("/api", api)
+        .fallback(serve_web_asset)
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024)) // 64MB per chunk/direct upload request
+        .layer(CompressionLayer::new())
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+async fn serve_web_asset(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
+    let raw_path = uri.path().trim_start_matches('/');
+    let rel = if raw_path.is_empty() {
+        "index.html"
+    } else {
+        raw_path
+    };
+
+    // Optional disk hot-reload during development (`--dev-web ./web`)
+    if let Some(ref dev_dir) = state.cfg.dev_web {
+        let candidate = dev_dir.join(rel);
+        let target = if candidate.is_file() {
+            candidate
+        } else {
+            dev_dir.join("index.html")
+        };
+        if let Ok(bytes) = tokio::fs::read(&target).await {
+            let mime = mime_guess::from_path(&target).first_or_octet_stream();
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime.as_ref())
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(Body::from(bytes))
+                .unwrap();
+        }
+    }
+
+    let asset = WebAssets::get(rel).or_else(|| WebAssets::get("index.html"));
+    match asset {
+        Some(file) => {
+            let mime = mime_guess::from_path(rel).first_or_octet_stream();
+            let cache = if rel == "index.html" {
+                "no-cache"
+            } else {
+                "public, max-age=86400"
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime.as_ref())
+                .header(header::CACHE_CONTROL, cache)
+                .body(Body::from(file.data.into_owned()))
+                .unwrap()
+        }
+        None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+    }
+}

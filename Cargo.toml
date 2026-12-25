@@ -1,0 +1,59 @@
+[package]
+name = "lumina"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance local single-binary photo album with multimodal semantic, OCR, face, and geo search"
+
+[dependencies]
+# Async runtime & HTTP server
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time", "signal", "process"] }
+axum = { version = "0.8", features = ["multipart"] }
+tower-http = { version = "0.6", features = ["cors", "compression-gzip", "trace"] }
+futures = "0.3"
+tokio-stream = { version = "0.1", features = ["sync"] }
+bytes = "1"
+
+# Serialization & CLI
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+
+# Embedded Web UI
+rust-embed = "8"
+mime_guess = "2"
+
+# Storage: SQLite + Full-Text Search (Chinese + English) + Mmap Vectors
+rusqlite = { version = "0.32", features = ["bundled"] }
+tantivy = "0.22"
+jieba-rs = "0.7"
+roaring = "0.10"
+rayon = "1"
+parking_lot = "0.12"
+
+# Image & Media Processing (Pure Rust + SIMD + WebP)
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
+fast_image_resize = { version = "5", features = ["image"] }
+webp = "0.3"
+kamadak-exif = "0.5"
+thumbhash = "0.1"
+blake3 = "1"
+
+# ONNX AI Inference (Dynamic Runtime Load -> CPU / OpenVINO / DirectML)
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray", "directml", "openvino"] }
+ndarray = "0.17"
+
+# Utilities
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+base64 = "0.22"
+num_cpus = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

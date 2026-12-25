@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lumina — 极速本地云相册</title>
+  <link rel="stylesheet" href="/css/app.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="18" height="18" rx="4"/>
+            <circle cx="9" cy="9" r="2"/>
+            <path d="M21 15l-5-5L5 21"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">Lumina</div>
+          <div class="brand-sub">Local Photo Vault</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <div class="nav-group-label">图库视图</div>
+        <button class="nav-item active" data-view="timeline">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>全部照片</span>
+          <span class="nav-badge" id="badge-all">0</span>
+        </button>
+        <button class="nav-item" data-view="favorites">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
+          <span>收藏夹</span>
+          <span class="nav-badge" id="badge-fav">0</span>
+        </button>
+        <button class="nav-item" data-view="videos">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="23 7 17 12 23 17 23 7"/></svg>
+          <span>视频</span>
+          <span class="nav-badge" id="badge-videos">0</span>
+        </button>
+
+        <div class="nav-group-label">探索与整理</div>
+        <button class="nav-item" data-view="map">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/></svg>
+          <span>地图足迹</span>
+        </button>
+        <button class="nav-item" data-view="people">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a6 6 0 0 1 12 0v2"/><circle cx="18" cy="9" r="2.5"/></svg>
+          <span>人物</span>
+          <span class="nav-badge" id="badge-people">0</span>
+        </button>
+        <button class="nav-item" data-view="albums">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          <span>相册与智能相册</span>
+          <span class="nav-badge" id="badge-albums">0</span>
+        </button>
+        <button class="nav-item" data-view="duplicates">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M5 16H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v1"/></svg>
+          <span>相似与连拍清理</span>
+        </button>
+
+        <div class="nav-group-label">系统</div>
+        <button class="nav-item" data-view="system">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48l2.83-2.83"/></svg>
+          <span>AI 算力与模型</span>
+          <span class="nav-dot" id="ai-status-dot" title="后台索引状态"></span>
+        </button>
+        <button class="nav-item" data-view="trash">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+          <span>回收站</span>
+          <span class="nav-badge" id="badge-trash">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer" id="sidebar-stats">
+        <div class="storage-row">
+          <span>本地库占用</span>
+          <strong id="sidebar-bytes">0 B</strong>
+        </div>
+        <div class="pipeline-mini" id="sidebar-pipeline-pill">
+          <span class="pulse-dot idle"></span>
+          <span id="sidebar-pipeline-text">索引就绪</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Column -->
+    <div class="main-col">
+      <!-- Top Bar with Super Search Omnibox -->
+      <header class="topbar">
+        <div class="search-wrap" id="search-wrap">
+          <div class="search-box">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input
+              id="search-input"
+              type="text"
+              autocomplete="off"
+              placeholder="试试搜：去年夏天在日本拍的拉面 / ocr:发票 / camera:sony / 竖图 收藏  (按 / 聚焦)"
+            />
+            <button id="search-clear-btn" class="icon-btn hidden" title="清空搜索">✕</button>
+            <button id="img-search-btn" class="icon-btn" title="以图搜图（上传图片找相似）">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="12" cy="12" r="3"/><path d="M8 5l1.5-2h5L16 5"/></svg>
+            </button>
+            <input id="img-search-file" type="file" accept="image/*" class="hidden" />
+            <button id="filter-toggle-btn" class="icon-btn" title="高级筛选与智能相册">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="4" y1="6" x2="20" y2="6"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
+            </button>
+          </div>
+          <!-- Live Autocomplete Dropdown -->
+          <div id="search-suggestions" class="suggest-dropdown hidden"></div>
+        </div>
+
+        <div class="topbar-actions">
+          <label class="btn btn-primary upload-btn" title="选择照片或直接拖拽文件/文件夹到窗口">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <span>上传照片</span>
+            <input id="file-upload-input" type="file" multiple accept="image/*,video/*,.arw,.cr2,.cr3,.nef,.dng,.orf,.rw2,.raf,.heic,.heif" class="hidden" />
+          </label>
+          <label class="btn btn-ghost" title="上传整个本地文件夹（自动保留文件夹名为相册）">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            <span>传文件夹</span>
+            <input id="folder-upload-input" type="file" webkitdirectory directory multiple class="hidden" />
+          </label>
+          <button id="theme-toggle-btn" class="icon-btn" title="切换深浅主题">◐</button>
+        </div>
+      </header>
+
+      <!-- Advanced Filter Panel (Collapsible) -->
+      <div id="filter-panel" class="filter-panel hidden">
+        <div class="filter-grid">
+          <div class="filter-field">
+            <label>开始日期</label>
+            <input type="date" id="flt-date-from" />
+          </div>
+          <div class="filter-field">
+            <label>结束日期</label>
+            <input type="date" id="flt-date-to" />
+          </div>
+          <div class="filter-field">
+            <label>媒体类型</label>
+            <select id="flt-media-type">
+              <option value="">全部</option>
+              <option value="photo">照片</option>
+              <option value="video">视频</option>
+              <option value="raw">RAW</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label>构图方向</label>
+            <select id="flt-orientation">
+              <option value="">全部</option>
+              <option value="landscape">横图</option>
+              <option value="portrait">竖图</option>
+              <option value="square">方图</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label>设备 / 相机</label>
+            <input type="text" id="flt-camera" placeholder="如 Sony / iPhone" />
+          </div>
+          <div class="filter-field">
+            <label>地点</label>
+            <input type="text" id="flt-location" placeholder="如 北京 / 东京" />
+          </div>
+          <div class="filter-field checkbox-field">
+            <label><input type="checkbox" id="flt-fav" /> 仅看已收藏</label>
+          </div>
+        </div>
+        <div class="filter-actions">
+          <button id="flt-apply-btn" class="btn btn-primary btn-sm">应用筛选</button>
+          <button id="flt-reset-btn" class="btn btn-ghost btn-sm">重置</button>
+          <button id="save-smart-album-btn" class="btn btn-ghost btn-sm">★ 保存为智能相册</button>
+        </div>
+      </div>
+
+      <!-- Parsed Search Chips & Context Banner -->
+      <div id="search-meta-bar" class="search-meta-bar hidden">
+        <div id="search-chips" class="chips-row"></div>
+        <div id="search-stats" class="search-stats"></div>
+      </div>
+
+      <!-- Batch Selection Floating Bar -->
+      <div id="batch-bar" class="batch-bar hidden">
+        <div class="batch-left">
+          <strong id="batch-count">已选 0 项</strong>
+          <button class="btn btn-ghost btn-xs" id="batch-clear-btn">取消选择</button>
+        </div>
+        <div class="batch-actions" id="batch-actions-normal">
+          <button class="btn btn-ghost btn-xs" id="batch-fav-btn">♥ 收藏</button>
+          <button class="btn btn-ghost btn-xs" id="batch-album-btn">+ 加入相册</button>
+          <button class="btn btn-ghost btn-xs" id="batch-tag-btn"># 打标签</button>
+          <button class="btn btn-ghost btn-xs" id="batch-meta-btn">✎ 改时间/地点</button>
+          <button class="btn btn-ghost btn-xs" id="batch-zip-btn">↓ 打包下载</button>
+          <button class="btn btn-danger btn-xs" id="batch-del-btn">🗑 移入回收站</button>
+        </div>
+        <div class="batch-actions hidden" id="batch-actions-trash">
+          <button class="btn btn-primary btn-xs" id="batch-restore-btn">↩ 恢复照片</button>
+          <button class="btn btn-danger btn-xs" id="batch-purge-btn">✕ 彻底删除</button>
+        </div>
+      </div>
+
+      <!-- Main Viewport -->
+      <main id="viewport" class="viewport">
+        <!-- Dynamic views render inside here -->
+      </main>
+    </div>
+
+    <!-- Right-side Floating Time Scrubber (for Timeline) -->
+    <div id="time-scrubber" class="time-scrubber hidden"></div>
+  </div>
+
+  <!-- Full-Window Drag-and-Drop Overlay -->
+  <div id="drop-overlay" class="drop-overlay hidden">
+    <div class="drop-card">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+      <h2>松手立即极速入库</h2>
+      <p>支持批量照片、视频、RAW 以及整个本地文件夹（自动 BLAKE3 秒传去重）</p>
+    </div>
+  </div>
+
+  <!-- Persistent Upload Queue Drawer -->
+  <div id="upload-drawer" class="upload-drawer hidden">
+    <div class="upload-drawer-header">
+      <div class="upload-title" id="upload-summary">正在上传...</div>
+      <div class="upload-controls">
+        <button id="upload-pause-btn" class="btn btn-ghost btn-xs">暂停</button>
+        <button id="upload-close-btn" class="icon-btn btn-xs">✕</button>
+      </div>
+    </div>
+    <div class="upload-overall-bar"><div id="upload-overall-fill"></div></div>
+    <div id="upload-list" class="upload-list"></div>
+  </div>
+
+  <!-- Fullscreen Lightbox -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
+    <div class="lb-topbar">
+      <div class="lb-title" id="lb-filename"></div>
+      <div class="lb-actions">
+        <button class="icon-btn" id="lb-similar-btn" title="查找视觉/语义相似照片">✦ 找相似</button>
+        <button class="icon-btn" id="lb-fav-btn" title="收藏 (F)">♡</button>
+        <a class="icon-btn" id="lb-download-btn" title="下载原图" download>↓</a>
+        <button class="icon-btn" id="lb-info-btn" title="照片详情 / EXIF / OCR (I)">ⓘ</button>
+        <button class="icon-btn" id="lb-del-btn" title="移入回收站 (Del)">🗑</button>
+        <button class="icon-btn" id="lb-close-btn" title="关闭 (Esc)">✕</button>
+      </div>
+    </div>
+    <div class="lb-body">
+      <div class="lb-stage" id="lb-stage">
+        <button class="lb-nav lb-prev" id="lb-prev-btn" title="上一张 (←)">‹</button>
+        <div class="lb-media-wrap" id="lb-media-wrap"></div>
+        <button class="lb-nav lb-next" id="lb-next-btn" title="下一张 (→)">›</button>
+      </div>
+      <aside class="lb-sidebar" id="lb-sidebar">
+        <div id="lb-details-content"></div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Reusable Lightweight Modal -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-dialog" id="modal-dialog"></div>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

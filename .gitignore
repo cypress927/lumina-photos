@@ -1,0 +1,7 @@
+/target
+/lumina.exe
+/data
+/models
+*.log
+.DS_Store
+Thumbs.db
