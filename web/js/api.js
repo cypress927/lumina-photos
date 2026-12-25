@@ -182,6 +182,10 @@ export const api = {
       body: JSON.stringify({ allow_lan }),
     });
   },
+  listUploadSessions() { return request('/api/upload/sessions'); },
+  cancelUploadSession(uploadId) {
+    return request(`/api/upload/session/${encodeURIComponent(uploadId)}`, { method: 'DELETE' });
+  },
   triggerReindex(target) {
     return request('/api/system/reindex', {
       method: 'POST',
@@ -232,4 +236,28 @@ export function toast(msg, ms = 2600) {
 
 export function escapeHtml(str) {
   return String(str ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+export async function copyText(text) {
+  const s = String(text ?? '');
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(s);
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = s;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
 }

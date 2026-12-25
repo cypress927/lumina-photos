@@ -52,7 +52,17 @@ pub struct InitUploadReq {
 pub struct InitUploadResp {
     pub upload_id: Option<String>,
     pub duplicate: bool,
+    pub resumed: bool,
+    pub received_bytes: i64,
     pub photo_id: Option<i64>,
+}
+
+/// Reconcile recorded `received_bytes` against actual `.part` file length on disk so we never
+/// resume past bytes that were actually flushed before a sudden crash or power loss.
+fn safe_received_bytes(uploads_dir: &std::path::Path, upload_id: &str, recorded: i64, total: i64) -> i64 {
+    let part = uploads_dir.join(format!("{upload_id}.part"));
+    let disk_len = std::fs::metadata(&part).map(|m| m.len() as i64).unwrap_or(0);
+    disk_len.min(recorded).min(total.max(0)).max(0)
 }
 
 pub async fn init_session(
@@ -70,9 +80,32 @@ pub async fn init_session(
             return Ok(Json(InitUploadResp {
                 upload_id: None,
                 duplicate: true,
+                resumed: false,
+                received_bytes: req.total_size,
                 photo_id: Some(existing_id),
             }));
         }
+    }
+
+    // Resume existing interrupted session for the same file if present (survives refresh & server restart!)
+    if let Ok(Some(existing)) =
+        state
+            .db
+            .find_resumable_upload_session(&req.filename, req.total_size, req.last_modified_ms)
+    {
+        let safe_pos = safe_received_bytes(
+            &state.cfg.uploads_dir,
+            &existing.id,
+            existing.received_bytes,
+            existing.total_size,
+        );
+        return Ok(Json(InitUploadResp {
+            upload_id: Some(existing.id),
+            duplicate: false,
+            resumed: safe_pos > 0,
+            received_bytes: safe_pos,
+            photo_id: None,
+        }));
     }
 
     let upload_id = Uuid::new_v4().to_string();
@@ -91,8 +124,88 @@ pub async fn init_session(
     Ok(Json(InitUploadResp {
         upload_id: Some(upload_id),
         duplicate: false,
+        resumed: false,
+        received_bytes: 0,
         photo_id: None,
     }))
+}
+
+#[derive(Serialize)]
+pub struct UploadSessionInfo {
+    pub upload_id: String,
+    pub filename: String,
+    pub total_size: i64,
+    pub received_bytes: i64,
+    pub last_modified_ms: Option<i64>,
+    pub created_at: i64,
+}
+
+pub async fn list_sessions(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<UploadSessionInfo>>, (StatusCode, String)> {
+    let sessions = state
+        .db
+        .list_upload_sessions()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let max_age_ms = 7 * 24 * 3600 * 1000i64;
+    let mut active = Vec::new();
+
+    for s in sessions {
+        let part = state.cfg.uploads_dir.join(format!("{}.part", s.id));
+        let disk_exists = part.exists();
+        // Auto-prune abandoned sessions older than 7 days
+        if now_ms - s.created_at > max_age_ms {
+            let _ = std::fs::remove_file(&part);
+            let _ = state.db.delete_upload_session(&s.id);
+            continue;
+        }
+        let safe_pos = if disk_exists {
+            safe_received_bytes(&state.cfg.uploads_dir, &s.id, s.received_bytes, s.total_size)
+        } else {
+            0
+        };
+        active.push(UploadSessionInfo {
+            upload_id: s.id,
+            filename: s.filename,
+            total_size: s.total_size,
+            received_bytes: safe_pos,
+            last_modified_ms: s.last_modified_ms,
+            created_at: s.created_at,
+        });
+    }
+    Ok(Json(active))
+}
+
+pub async fn get_session_status(
+    State(state): State<Arc<AppState>>,
+    Path(upload_id): Path<String>,
+) -> Result<Json<UploadSessionInfo>, (StatusCode, String)> {
+    let s = state
+        .db
+        .get_upload_session(&upload_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Upload session not found".to_string()))?;
+    let safe_pos = safe_received_bytes(&state.cfg.uploads_dir, &s.id, s.received_bytes, s.total_size);
+    Ok(Json(UploadSessionInfo {
+        upload_id: s.id,
+        filename: s.filename,
+        total_size: s.total_size,
+        received_bytes: safe_pos,
+        last_modified_ms: s.last_modified_ms,
+        created_at: s.created_at,
+    }))
+}
+
+pub async fn cancel_session(
+    State(state): State<Arc<AppState>>,
+    Path(upload_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let staging = state.cfg.uploads_dir.join(format!("{upload_id}.part"));
+    let _ = std::fs::remove_file(&staging);
+    let _ = state.db.delete_upload_session(&upload_id);
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -112,6 +225,14 @@ pub async fn upload_chunk(
     Query(q): Query<ChunkQuery>,
     body: Bytes,
 ) -> Result<Json<ChunkResp>, (StatusCode, String)> {
+    let Some(_) = state
+        .db
+        .get_upload_session(&upload_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    else {
+        return Err((StatusCode::NOT_FOUND, "Upload session not found".to_string()));
+    };
+
     let staging = state.cfg.uploads_dir.join(format!("{upload_id}.part"));
     let offset = q.offset;
     let end_pos = offset + body.len() as u64;
@@ -149,13 +270,22 @@ pub async fn complete_session(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Upload session not found".to_string()))?;
 
-    let (filename, _client_hash, _total_size, _received, album_id, last_modified_ms) = session;
     let staging = state.cfg.uploads_dir.join(format!("{upload_id}.part"));
     if !staging.exists() {
         return Err((StatusCode::BAD_REQUEST, "No uploaded data found".into()));
     }
+    let disk_len = std::fs::metadata(&staging).map(|m| m.len() as i64).unwrap_or(0);
+    if session.total_size > 0 && disk_len < session.total_size {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Upload incomplete: {disk_len} / {} bytes received", session.total_size),
+        ));
+    }
 
     let st = Arc::clone(&state);
+    let filename = session.filename;
+    let album_id = session.album_id;
+    let last_modified_ms = session.last_modified_ms;
     let resp = tokio::task::spawn_blocking(move || {
         ingest_staged_file(&st, staging, filename, album_id, last_modified_ms)
     })

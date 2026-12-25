@@ -1,4 +1,4 @@
-import { api, escapeHtml, formatBytes, formatDateTime, formatDuration, toast } from './api.js';
+import { api, copyText, escapeHtml, formatBytes, formatDateTime, formatDuration, toast } from './api.js';
 
 export class Lightbox {
   constructor({ onMutated, onFindSimilar, onFilterPerson, onFilterTag }) {
@@ -26,6 +26,7 @@ export class Lightbox {
     document.getElementById('lb-prev-btn').addEventListener('click', () => this.step(-1));
     document.getElementById('lb-next-btn').addEventListener('click', () => this.step(1));
     document.getElementById('lb-info-btn').addEventListener('click', () => this.toggleSidebar());
+    document.getElementById('lb-sheet-close-btn')?.addEventListener('click', () => this.setSidebarOpen(false));
     document.getElementById('lb-fav-btn').addEventListener('click', () => this.toggleFavorite());
     document.getElementById('lb-del-btn').addEventListener('click', () => this.deleteCurrent());
     document.getElementById('lb-similar-btn').addEventListener('click', () => {
@@ -34,6 +35,8 @@ export class Lightbox {
       this.close();
       this.onFindSimilar(cur.id);
     });
+
+    this.bindTouchGestures();
 
     window.addEventListener('keydown', (e) => {
       if (this.root.classList.contains('hidden')) return;
@@ -47,18 +50,63 @@ export class Lightbox {
     });
   }
 
+  bindTouchGestures() {
+    let startX = 0, startY = 0, dx = 0, dy = 0, tracking = false;
+    this.stage.addEventListener('touchstart', (e) => {
+      if (e.touches.length !== 1) {
+        tracking = false;
+        return;
+      }
+      if (e.target.closest('button, video')) return;
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      dx = 0;
+      dy = 0;
+      tracking = true;
+      this.mediaWrap.style.transition = 'none';
+    }, { passive: true });
+
+    this.stage.addEventListener('touchmove', (e) => {
+      if (!tracking || e.touches.length !== 1) return;
+      dx = e.touches[0].clientX - startX;
+      dy = e.touches[0].clientY - startY;
+      if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 10) {
+        this.mediaWrap.style.transform = `translate3d(${dx * 0.65}px, 0, 0)`;
+      } else if (dy > 14 && dy > Math.abs(dx)) {
+        this.mediaWrap.style.transform = `translate3d(0, ${dy * 0.55}px, 0)`;
+      }
+    }, { passive: true });
+
+    const endGesture = () => {
+      if (!tracking) return;
+      tracking = false;
+      this.mediaWrap.style.transition = 'transform 0.18s ease';
+      this.mediaWrap.style.transform = '';
+      if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+        this.step(dx < 0 ? 1 : -1);
+      } else if (dy > 95 && dy > Math.abs(dx) * 1.3) {
+        this.close();
+      }
+    };
+    this.stage.addEventListener('touchend', endGesture, { passive: true });
+    this.stage.addEventListener('touchcancel', endGesture, { passive: true });
+  }
+
   open(items, index = 0) {
     if (!items || items.length === 0) return;
     this.items = items;
     this.index = Math.max(0, Math.min(index, items.length - 1));
     this.showOriginal = false;
     this.root.classList.remove('hidden');
+    // On mobile/narrow viewports default info sheet closed so photo fills 100% of screen!
+    this.setSidebarOpen(window.innerWidth > 820);
     this.renderCurrent();
   }
 
   close() {
     this.root.classList.add('hidden');
     this.mediaWrap.innerHTML = '';
+    this.mediaWrap.style.transform = '';
   }
 
   step(delta) {
@@ -69,10 +117,16 @@ export class Lightbox {
     this.renderCurrent();
   }
 
-  toggleSidebar() {
-    this.showSidebar = !this.showSidebar;
+  setSidebarOpen(open) {
+    this.showSidebar = !!open;
     this.sidebar.classList.toggle('hidden', !this.showSidebar);
+    this.sidebar.classList.toggle('sheet-open', this.showSidebar);
     this.stage.classList.toggle('no-sidebar', !this.showSidebar);
+    document.getElementById('lb-info-btn')?.classList.toggle('active', this.showSidebar);
+  }
+
+  toggleSidebar() {
+    this.setSidebarOpen(!this.showSidebar);
   }
 
   async renderCurrent() {
@@ -248,13 +302,14 @@ export class Lightbox {
         if (vid) {
           vid.currentTime = ms / 1000;
           vid.play?.().catch(() => {});
+          if (window.innerWidth <= 820) this.setSidebarOpen(false);
         }
       });
     });
 
-    this.detailsEl.querySelector('#lb-copy-ocr')?.addEventListener('click', () => {
-      navigator.clipboard?.writeText(d.ocr_text || '');
-      toast('已复制图内文字');
+    this.detailsEl.querySelector('#lb-copy-ocr')?.addEventListener('click', async () => {
+      const ok = await copyText(d.ocr_text || '');
+      toast(ok ? '已复制图内文字' : '请长按文本框手动复制');
     });
 
     this.detailsEl.querySelector('#lb-orig-btn')?.addEventListener('click', () => {

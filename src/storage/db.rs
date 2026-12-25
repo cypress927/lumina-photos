@@ -180,6 +180,18 @@ pub struct JobRecord {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadSessionRecord {
+    pub id: String,
+    pub filename: String,
+    pub blake3: Option<String>,
+    pub total_size: i64,
+    pub received_bytes: i64,
+    pub album_id: Option<i64>,
+    pub last_modified_ms: Option<i64>,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LibraryStats {
     pub total_photos: i64,
@@ -1656,18 +1668,105 @@ impl Database {
         Ok(())
     }
 
-    pub fn get_upload_session(
-        &self,
-        id: &str,
-    ) -> Result<Option<(String, Option<String>, i64, i64, Option<i64>, Option<i64>)>> {
+    pub fn get_upload_session(&self, id: &str) -> Result<Option<UploadSessionRecord>> {
         let conn = self.read_conn();
         Ok(conn
             .query_row(
-                "SELECT filename, blake3, total_size, received_bytes, album_id, last_modified_ms FROM upload_sessions WHERE id = ?1",
+                "SELECT id, filename, blake3, total_size, received_bytes, album_id, last_modified_ms, created_at
+                 FROM upload_sessions WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| {
+                    Ok(UploadSessionRecord {
+                        id: r.get(0)?,
+                        filename: r.get(1)?,
+                        blake3: r.get(2)?,
+                        total_size: r.get(3)?,
+                        received_bytes: r.get(4)?,
+                        album_id: r.get(5)?,
+                        last_modified_ms: r.get(6)?,
+                        created_at: r.get(7)?,
+                    })
+                },
             )
             .optional()?)
+    }
+
+    /// Find an existing interrupted upload session for the exact same file (filename + size + mtime)
+    /// so browser refresh, network drop, or server restart resumes seamlessly from received_bytes!
+    pub fn find_resumable_upload_session(
+        &self,
+        filename: &str,
+        total_size: i64,
+        last_modified_ms: Option<i64>,
+    ) -> Result<Option<UploadSessionRecord>> {
+        let conn = self.read_conn();
+        let row = if let Some(mtime) = last_modified_ms {
+            conn.query_row(
+                "SELECT id, filename, blake3, total_size, received_bytes, album_id, last_modified_ms, created_at
+                 FROM upload_sessions
+                 WHERE filename = ?1 AND total_size = ?2 AND last_modified_ms = ?3
+                 ORDER BY received_bytes DESC, created_at DESC LIMIT 1",
+                params![filename, total_size, mtime],
+                |r| {
+                    Ok(UploadSessionRecord {
+                        id: r.get(0)?,
+                        filename: r.get(1)?,
+                        blake3: r.get(2)?,
+                        total_size: r.get(3)?,
+                        received_bytes: r.get(4)?,
+                        album_id: r.get(5)?,
+                        last_modified_ms: r.get(6)?,
+                        created_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?
+        } else {
+            conn.query_row(
+                "SELECT id, filename, blake3, total_size, received_bytes, album_id, last_modified_ms, created_at
+                 FROM upload_sessions
+                 WHERE filename = ?1 AND total_size = ?2
+                 ORDER BY received_bytes DESC, created_at DESC LIMIT 1",
+                params![filename, total_size],
+                |r| {
+                    Ok(UploadSessionRecord {
+                        id: r.get(0)?,
+                        filename: r.get(1)?,
+                        blake3: r.get(2)?,
+                        total_size: r.get(3)?,
+                        received_bytes: r.get(4)?,
+                        album_id: r.get(5)?,
+                        last_modified_ms: r.get(6)?,
+                        created_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?
+        };
+        Ok(row)
+    }
+
+    pub fn list_upload_sessions(&self) -> Result<Vec<UploadSessionRecord>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, filename, blake3, total_size, received_bytes, album_id, last_modified_ms, created_at
+             FROM upload_sessions ORDER BY created_at DESC LIMIT 200",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(UploadSessionRecord {
+                    id: r.get(0)?,
+                    filename: r.get(1)?,
+                    blake3: r.get(2)?,
+                    total_size: r.get(3)?,
+                    received_bytes: r.get(4)?,
+                    album_id: r.get(5)?,
+                    last_modified_ms: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn update_upload_received(&self, id: &str, received_bytes: i64) -> Result<()> {

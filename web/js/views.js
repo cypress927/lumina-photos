@@ -1,4 +1,4 @@
-import { api, escapeHtml, formatBytes, toast } from './api.js';
+import { api, copyText, escapeHtml, formatBytes, toast } from './api.js';
 
 // ---- Map View (100% Offline Interactive Canvas Map + Optional OSM Tiles) ----
 
@@ -238,6 +238,48 @@ export async function renderMapView(viewport, onSelectCluster) {
       }
     }
   });
+
+  // Mobile touch support: 1-finger pan, 2-finger pinch zoom, tap cluster bubble
+  let touchPan = null;
+  let pinchStartDist = 0;
+  let pinchStartZoom = zoom;
+  canvas.addEventListener('touchstart', (e) => {
+    if (e.touches.length === 1) {
+      touchPan = { x: e.touches[0].clientX, y: e.touches[0].clientY, lon: centerLon, lat: centerLat, moved: false };
+    } else if (e.touches.length === 2) {
+      touchPan = null;
+      pinchStartDist = Math.hypot(
+        e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY
+      );
+      pinchStartZoom = zoom;
+    }
+  }, { passive: true });
+  canvas.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    if (e.touches.length === 1 && touchPan) {
+      const dx = e.touches[0].clientX - touchPan.x;
+      const dy = e.touches[0].clientY - touchPan.y;
+      if (Math.abs(dx) + Math.abs(dy) > 5) touchPan.moved = true;
+      const dpr = window.devicePixelRatio || 1;
+      const scale = Math.pow(2, zoom) * (canvas.width / 360) * 0.48;
+      centerLon = Math.max(-180, Math.min(180, touchPan.lon - (dx * dpr) / scale));
+      centerLat = Math.max(-80, Math.min(80, touchPan.lat + (dy * dpr) / (scale * 1.18)));
+      draw();
+    } else if (e.touches.length === 2 && pinchStartDist > 0) {
+      const dist = Math.hypot(
+        e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY
+      );
+      zoom = Math.max(1.2, Math.min(13, pinchStartZoom + Math.log2(dist / pinchStartDist) * 1.4));
+      draw();
+    }
+  }, { passive: false });
+  canvas.addEventListener('touchend', () => {
+    if (touchPan?.moved || pinchStartDist > 0) scheduleLoad();
+    touchPan = null;
+    pinchStartDist = 0;
+  }, { passive: true });
 
   document.getElementById('map-china-btn').addEventListener('click', () => {
     centerLon = 105; centerLat = 34; zoom = 3.6; draw(); loadClusters();
@@ -859,23 +901,8 @@ export async function renderSystemView(viewport, onRefreshGlobal) {
   viewport.querySelectorAll('[data-copy-url]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const url = btn.dataset.copyUrl;
-      try {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(url);
-        } else {
-          const ta = document.createElement('textarea');
-          ta.value = url;
-          ta.style.position = 'fixed';
-          ta.style.opacity = '0';
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand('copy');
-          ta.remove();
-        }
-        toast(`已复制：${url}`);
-      } catch {
-        toast(`请手动复制：${url}`);
-      }
+      const ok = await copyText(url);
+      toast(ok ? `已复制：${url}` : `请手动复制：${url}`);
     });
   });
 

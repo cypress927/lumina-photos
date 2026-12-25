@@ -2,13 +2,18 @@
 <html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0c0e13" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>Lumina — 极速本地云相册</title>
   <link rel="stylesheet" href="/css/app.css" />
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- Sidebar -->
+    <!-- Mobile Drawer Backdrop -->
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+    <!-- Sidebar (Desktop static / Mobile slide-in drawer) -->
     <aside class="sidebar" id="sidebar">
       <div class="brand">
         <div class="brand-logo">
@@ -22,6 +27,7 @@
           <div class="brand-name">Lumina</div>
           <div class="brand-sub">Local Photo Vault</div>
         </div>
+        <button id="sidebar-close-btn" class="icon-btn mobile-only" style="margin-left:auto" title="关闭菜单">✕</button>
       </div>
 
       <nav class="nav-list">
@@ -84,6 +90,7 @@
           <span class="pulse-dot idle"></span>
           <span id="sidebar-pipeline-text">索引就绪</span>
         </div>
+        <button class="btn btn-ghost btn-xs" id="sidebar-uploads-btn" style="width:100%;justify-content:center">↑ 查看传输任务队列</button>
       </div>
     </aside>
 
@@ -91,6 +98,9 @@
     <div class="main-col">
       <!-- Top Bar with Super Search Omnibox -->
       <header class="topbar">
+        <button id="mobile-menu-btn" class="icon-btn mobile-only" title="打开导航菜单" aria-label="菜单">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        </button>
         <div class="search-wrap" id="search-wrap">
           <div class="search-box">
             <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -98,7 +108,7 @@
               id="search-input"
               type="text"
               autocomplete="off"
-              placeholder="试试搜：去年夏天在日本拍的拉面 / ocr:发票 / camera:sony / 竖图 收藏  (按 / 聚焦)"
+              placeholder="搜照片/视频：山脉 / ocr:发票 / 东京 / 收藏"
             />
             <button id="search-clear-btn" class="icon-btn hidden" title="清空搜索">✕</button>
             <button id="img-search-btn" class="icon-btn" title="以图搜图（上传图片找相似）">
@@ -114,12 +124,13 @@
         </div>
 
         <div class="topbar-actions">
-          <label class="btn btn-primary upload-btn" title="选择照片或直接拖拽文件/文件夹到窗口">
+          <button id="mobile-select-btn" class="icon-btn mobile-only" title="多选照片">☑</button>
+          <input id="file-upload-input" type="file" multiple accept="image/*,video/*,.arw,.cr2,.cr3,.nef,.dng,.orf,.rw2,.raf,.heic,.heif" class="hidden" />
+          <label class="btn btn-primary upload-btn desktop-only" for="file-upload-input" title="选择照片或直接拖拽文件/文件夹到窗口">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
             <span>上传照片</span>
-            <input id="file-upload-input" type="file" multiple accept="image/*,video/*,.arw,.cr2,.cr3,.nef,.dng,.orf,.rw2,.raf,.heic,.heif" class="hidden" />
           </label>
-          <label class="btn btn-ghost" title="上传整个本地文件夹（自动保留文件夹名为相册）">
+          <label class="btn btn-ghost desktop-only" title="上传整个本地文件夹（自动保留文件夹名为相册）">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
             <span>传文件夹</span>
             <input id="folder-upload-input" type="file" webkitdirectory directory multiple class="hidden" />
@@ -210,6 +221,31 @@
 
     <!-- Right-side Floating Time Scrubber (for Timeline) -->
     <div id="time-scrubber" class="time-scrubber hidden"></div>
+
+    <!-- Mobile Bottom Tab Bar (visible on <= 768px) -->
+    <nav id="mobile-bottom-nav" class="mobile-bottom-nav" aria-label="移动端导航">
+      <button class="mb-tab active" data-mb-view="timeline">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>照片</span>
+      </button>
+      <button class="mb-tab" data-mb-view="albums">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        <span>相册</span>
+      </button>
+      <label class="mb-tab mb-tab-upload">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+        <span>上传</span>
+        <input id="mobile-upload-input" type="file" multiple accept="image/*,video/*,.heic,.heif,.dng,.arw,.cr2,.cr3,.nef" class="hidden" />
+      </label>
+      <button class="mb-tab" data-mb-view="people">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a6 6 0 0 1 12 0v2"/><circle cx="18" cy="9" r="2.5"/></svg>
+        <span>人物</span>
+      </button>
+      <button class="mb-tab" id="mb-more-btn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg>
+        <span>更多</span>
+      </button>
+    </nav>
   </div>
 
   <!-- Full-Window Drag-and-Drop Overlay -->
@@ -217,17 +253,25 @@
     <div class="drop-card">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
       <h2>松手立即极速入库</h2>
-      <p>支持批量照片、视频、RAW 以及整个本地文件夹（自动 BLAKE3 秒传去重）</p>
+      <p>支持批量照片、视频、RAW 以及整个本地文件夹（自动 BLAKE3 秒传去重与断点续传）</p>
     </div>
   </div>
+
+  <!-- Minimized Floating Upload Pill -->
+  <button id="upload-fab" class="upload-fab hidden" title="展开传输队列">
+    <span class="pulse-dot busy"></span>
+    <span id="upload-fab-text">上传队列</span>
+  </button>
 
   <!-- Persistent Upload Queue Drawer -->
   <div id="upload-drawer" class="upload-drawer hidden">
     <div class="upload-drawer-header">
       <div class="upload-title" id="upload-summary">正在上传...</div>
       <div class="upload-controls">
+        <button id="upload-retry-btn" class="btn btn-primary btn-xs hidden">重试失败</button>
         <button id="upload-pause-btn" class="btn btn-ghost btn-xs">暂停</button>
-        <button id="upload-close-btn" class="icon-btn btn-xs">✕</button>
+        <button id="upload-clear-btn" class="btn btn-ghost btn-xs" title="清空已完成或取消未完成断点">清空</button>
+        <button id="upload-close-btn" class="icon-btn btn-xs" title="收起面板">✕</button>
       </div>
     </div>
     <div class="upload-overall-bar"><div id="upload-overall-fill"></div></div>
@@ -239,7 +283,7 @@
     <div class="lb-topbar">
       <div class="lb-title" id="lb-filename"></div>
       <div class="lb-actions">
-        <button class="icon-btn" id="lb-similar-btn" title="查找视觉/语义相似照片">✦ 找相似</button>
+        <button class="icon-btn" id="lb-similar-btn" title="查找视觉/语义相似照片">✦<span class="lb-btn-label"> 找相似</span></button>
         <button class="icon-btn" id="lb-fav-btn" title="收藏 (F)">♡</button>
         <a class="icon-btn" id="lb-download-btn" title="下载原图" download>↓</a>
         <button class="icon-btn" id="lb-info-btn" title="照片详情 / EXIF / OCR (I)">ⓘ</button>
@@ -254,6 +298,11 @@
         <button class="lb-nav lb-next" id="lb-next-btn" title="下一张 (→)">›</button>
       </div>
       <aside class="lb-sidebar" id="lb-sidebar">
+        <div class="lb-sheet-head mobile-only">
+          <div class="lb-sheet-handle"></div>
+          <strong>照片详情</strong>
+          <button class="icon-btn" id="lb-sheet-close-btn" title="收起详情">✕</button>
+        </div>
         <div id="lb-details-content"></div>
       </aside>
     </div>

@@ -48,6 +48,7 @@ impl AppState {
     pub fn initialize(cfg: AppConfig) -> Result<Arc<Self>> {
         let db = Arc::new(Database::open(&cfg.db_path)?);
         let _ = db.reset_running_jobs();
+        cleanup_stale_direct_uploads(&cfg.uploads_dir);
 
         let hardware = detect_hardware(cfg.models_root());
         let profile_key = PerfProfile::db_key(&hardware.machine_id);
@@ -379,4 +380,30 @@ pub fn is_usable_lan_v4(ip: Ipv4Addr) -> bool {
         && !ip.is_broadcast()
         && !is_tun_fake_ip
         && !is_network_zero
+}
+
+/// Remove orphaned single-shot `direct_*.part` temp files left behind by hard crashes,
+/// while preserving all resumable chunked `{uuid}.part` sessions across server restarts!
+fn cleanup_stale_direct_uploads(uploads_dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(uploads_dir) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(3600));
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with("direct_") && s.ends_with(".part") {
+            let stale = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .zip(cutoff)
+                .map(|(m, c)| m < c)
+                .unwrap_or(true);
+            if stale {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }

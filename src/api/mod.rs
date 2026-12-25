@@ -27,6 +27,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Upload & Ingestion
         .route("/upload/check", post(upload::check_hashes))
         .route("/upload/init", post(upload::init_session))
+        .route("/upload/sessions", get(upload::list_sessions))
+        .route(
+            "/upload/session/{upload_id}",
+            get(upload::get_session_status).delete(upload::cancel_session),
+        )
         .route("/upload/chunk/{upload_id}", put(upload::upload_chunk))
         .route("/upload/complete/{upload_id}", post(upload::complete_session))
         .route("/upload/direct", post(upload::direct_upload))

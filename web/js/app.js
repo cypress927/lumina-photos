@@ -81,13 +81,52 @@ class LuminaApp {
   }
 
   bindNav() {
+    const sidebar = document.getElementById('sidebar');
+    const backdrop = document.getElementById('sidebar-backdrop');
+    const closeDrawer = () => {
+      sidebar?.classList.remove('mobile-open');
+      backdrop?.classList.add('hidden');
+    };
+    const openDrawer = () => {
+      sidebar?.classList.add('mobile-open');
+      backdrop?.classList.remove('hidden');
+    };
+
+    document.getElementById('mobile-menu-btn')?.addEventListener('click', openDrawer);
+    document.getElementById('mb-more-btn')?.addEventListener('click', openDrawer);
+    document.getElementById('sidebar-close-btn')?.addEventListener('click', closeDrawer);
+    backdrop?.addEventListener('click', closeDrawer);
+
+    document.getElementById('sidebar-uploads-btn')?.addEventListener('click', () => {
+      closeDrawer();
+      this.uploader.openDrawer();
+    });
+
+    const mobileSelectBtn = document.getElementById('mobile-select-btn');
+    mobileSelectBtn?.addEventListener('click', () => {
+      const on = this.timeline.toggleManualSelectMode();
+      mobileSelectBtn.classList.toggle('active', on);
+      toast(on ? '已进入多选模式：轻点照片即可勾选' : '已退出多选模式');
+    });
+
     document.querySelectorAll('.nav-item').forEach((btn) => {
       btn.addEventListener('click', () => {
+        closeDrawer();
         this.clearSearchUI(false);
         this.navigate(btn.dataset.view);
       });
     });
+
+    document.querySelectorAll('[data-mb-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        closeDrawer();
+        this.clearSearchUI(false);
+        this.navigate(btn.dataset.mbView);
+      });
+    });
+
     document.getElementById('sidebar-pipeline-pill').addEventListener('click', () => {
+      closeDrawer();
       this.clearSearchUI(false);
       this.navigate('system');
     });
@@ -97,9 +136,15 @@ class LuminaApp {
     this.currentView = view;
     this.viewContext = ctx;
     this.timeline.clearSelection();
+    document.getElementById('mobile-select-btn')?.classList.remove('active');
 
     document.querySelectorAll('.nav-item').forEach((b) => {
       b.classList.toggle('active', b.dataset.view === view);
+    });
+    document.querySelectorAll('[data-mb-view]').forEach((b) => {
+      const v = b.dataset.mbView;
+      const isMatch = v === view || (v === 'albums' && view === 'album') || (v === 'people' && view === 'person');
+      b.classList.toggle('active', isMatch);
     });
 
     if (view !== 'search') {

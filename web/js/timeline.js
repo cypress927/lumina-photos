@@ -1,8 +1,11 @@
 import { api, escapeHtml, formatDuration, formatMonthLabel } from './api.js';
 import { thumbHashToDataURL } from './thumbhash.js';
 
-const TARGET_ROW_HEIGHT = 206;
 const MAX_HYDRATED_BUCKETS = 14;
+
+function getTargetRowHeight() {
+  return window.innerWidth <= 640 ? 124 : window.innerWidth <= 900 ? 168 : 206;
+}
 
 /**
  * Million-photo capable Bucket-Virtualized Justified Timeline Grid.
@@ -24,6 +27,7 @@ export class TimelineView {
     this.bucketAbort = new Map(); // month -> AbortController
     this.hydratedOrder = [];
     this.selectedIds = new Set();
+    this.manualSelectMode = false;
     this.lastClickedId = null;
     this.flatItems = []; // used for search/flat mode or lightbox list
     this.observer = null;
@@ -41,10 +45,21 @@ export class TimelineView {
 
   clearSelection() {
     this.selectedIds.clear();
+    this.manualSelectMode = false;
     this.lastClickedId = null;
     this.viewport.classList.remove('selecting-mode');
     this.viewport.querySelectorAll('.photo-tile.selected').forEach((el) => el.classList.remove('selected'));
     this.onSelectionChange(this.selectedIds);
+  }
+
+  toggleManualSelectMode() {
+    this.manualSelectMode = !this.manualSelectMode;
+    if (!this.manualSelectMode) {
+      this.selectedIds.clear();
+      this.lastClickedId = null;
+    }
+    this.syncSelectionVisuals();
+    return this.manualSelectMode;
   }
 
   getSelectedIds() {
@@ -79,14 +94,15 @@ export class TimelineView {
       return;
     }
 
-    const estCols = Math.max(2, Math.floor((this.viewport.clientWidth - 60) / 230));
+    const rowH = getTargetRowHeight();
+    const estCols = Math.max(2, Math.floor((this.viewport.clientWidth - 24) / Math.max(110, rowH * 1.15)));
     const frag = document.createDocumentFragment();
     for (const b of buckets) {
       const sec = document.createElement('section');
       sec.className = 'month-section';
       sec.dataset.month = b.month;
       const estRows = Math.ceil(b.count / estCols);
-      const estHeight = Math.max(TARGET_ROW_HEIGHT, estRows * (TARGET_ROW_HEIGHT + 4));
+      const estHeight = Math.max(rowH, estRows * (rowH + 4));
 
       sec.innerHTML = `
         <div class="month-header">
@@ -238,19 +254,20 @@ export class TimelineView {
   }
 
   appendTilesToGrid(grid, entries, isHitWrapper = false) {
+    const rowH = getTargetRowHeight();
     const frag = document.createDocumentFragment();
     for (const raw of entries) {
       const item = isHitWrapper ? (raw.item || raw) : raw;
       const reasons = isHitWrapper ? (raw.match_reasons || []) : [];
 
       const ratio = item.w > 0 && item.h > 0 ? Math.max(0.45, Math.min(2.6, item.w / item.h)) : 1.33;
-      const basis = Math.round(TARGET_ROW_HEIGHT * ratio);
+      const basis = Math.round(rowH * ratio);
 
       const tile = document.createElement('div');
       tile.className = 'photo-tile' + (this.selectedIds.has(item.id) ? ' selected' : '');
       tile.dataset.id = String(item.id);
       tile.style.width = `${basis}px`;
-      tile.style.height = `${TARGET_ROW_HEIGHT}px`;
+      tile.style.height = `${rowH}px`;
       tile.style.flexBasis = `${basis}px`;
       tile.style.flexGrow = String(ratio);
       tile.style.maxWidth = `${Math.round(basis * 1.65)}px`;
@@ -284,8 +301,45 @@ export class TimelineView {
         this.toggleSelect(item.id, e.shiftKey);
       });
 
+      // Touch long-press (450ms) enters multi-select cleanly on mobile without interfering with scroll
+      let lpTimer = null;
+      let lpStart = null;
+      let lpTriggered = false;
+      tile.addEventListener('touchstart', (e) => {
+        if (e.touches.length !== 1) return;
+        lpTriggered = false;
+        lpStart = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+        lpTimer = setTimeout(() => {
+          lpTriggered = true;
+          this.manualSelectMode = true;
+          this.toggleSelect(item.id, false);
+          navigator.vibrate?.(12);
+        }, 450);
+      }, { passive: true });
+      tile.addEventListener('touchmove', (e) => {
+        if (!lpTimer || !lpStart || e.touches.length !== 1) return;
+        const dx = Math.abs(e.touches[0].clientX - lpStart.x);
+        const dy = Math.abs(e.touches[0].clientY - lpStart.y);
+        if (dx > 10 || dy > 10) {
+          clearTimeout(lpTimer);
+          lpTimer = null;
+        }
+      }, { passive: true });
+      const cancelLp = () => {
+        if (lpTimer) {
+          clearTimeout(lpTimer);
+          lpTimer = null;
+        }
+      };
+      tile.addEventListener('touchend', cancelLp, { passive: true });
+      tile.addEventListener('touchcancel', cancelLp, { passive: true });
+
       tile.addEventListener('click', (e) => {
-        if (this.selectedIds.size > 0 || e.ctrlKey || e.metaKey || e.shiftKey) {
+        if (lpTriggered) {
+          lpTriggered = false;
+          return;
+        }
+        if (this.manualSelectMode || this.selectedIds.size > 0 || e.ctrlKey || e.metaKey || e.shiftKey) {
           this.toggleSelect(item.id, e.shiftKey);
           return;
         }
@@ -335,7 +389,7 @@ export class TimelineView {
   }
 
   syncSelectionVisuals() {
-    this.viewport.classList.toggle('selecting-mode', this.selectedIds.size > 0);
+    this.viewport.classList.toggle('selecting-mode', this.manualSelectMode || this.selectedIds.size > 0);
     this.viewport.querySelectorAll('.photo-tile').forEach((tile) => {
       const id = Number(tile.dataset.id);
       const sel = this.selectedIds.has(id);
