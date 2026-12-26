@@ -66,6 +66,7 @@ async fn main() -> anyhow::Result<()> {
 
     spawn_workers(state.clone());
     backup::spawn_backup_scheduler(state.clone());
+    spawn_quick_hash_backfill(state.clone());
 
     let app = api::build_router(state.clone());
 
@@ -160,4 +161,39 @@ async fn main() -> anyhow::Result<()> {
     let _ = state.face_pack.flush();
     let _ = state.fulltext.commit();
     Ok(())
+}
+
+/// One-shot lightweight background pass on startup that computes 128 KiB `quick_hash`
+/// for any legacy photos ingested before the cross-platform sync upgrade (~0.2ms/photo).
+fn spawn_quick_hash_backfill(state: std::sync::Arc<AppState>) {
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut total_filled = 0usize;
+            loop {
+                let Ok(batch) = state.db.list_photos_missing_quick_hash(500) else {
+                    break;
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                let mut progressed = false;
+                for (pid, rel) in batch {
+                    let full = state.cfg.resolve_original_path(&rel);
+                    if let Ok(qh) = crate::storage::files::hash_file_quick_sha256(&full) {
+                        if state.db.set_photo_quick_hash(pid, &qh).is_ok() {
+                            total_filled += 1;
+                            progressed = true;
+                        }
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            if total_filled > 0 {
+                tracing::info!("Backfilled fast quick_hash fingerprint for {total_filled} legacy photos");
+            }
+        })
+        .await;
+    });
 }

@@ -25,8 +25,9 @@ struct WebAssets;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let api = Router::new()
-        // Upload & Ingestion
+        // Upload, Ingestion & Cross-Platform Mobile Sync Reconciliation
         .route("/upload/check", post(upload::check_hashes))
+        .route("/upload/reconcile", post(upload::reconcile_sync))
         .route("/upload/init", post(upload::init_session))
         .route("/upload/sessions", get(upload::list_sessions))
         .route(
@@ -36,6 +37,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/upload/chunk/{upload_id}", put(upload::upload_chunk))
         .route("/upload/complete/{upload_id}", post(upload::complete_session))
         .route("/upload/direct", post(upload::direct_upload))
+        .route("/sync/state", get(upload::get_sync_state))
+        .route("/sync/cloud-ids", get(upload::list_sync_cloud_ids))
         // Timeline & Photos
         .route("/timeline/buckets", get(photos::get_buckets))
         .route("/timeline/bucket/{month}", get(photos::get_bucket_items))

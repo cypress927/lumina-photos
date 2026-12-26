@@ -8,7 +8,9 @@ use crate::storage::db::{
     BackupRunRecord, BackupTargetRecord, NewPhotoInput, FLAG_CLIP, FLAG_EXIF, FLAG_FACE,
     FLAG_FULLTEXT, FLAG_GEO, FLAG_OCR, FLAG_THUMB, FLAG_VISUAL,
 };
-use crate::storage::files::{hash_file_blake3, store_original_from_temp};
+use crate::storage::files::{
+    hash_file_blake3, hash_file_quick_sha256, store_original_from_temp,
+};
 use crate::storage::pack::{PackLocation, PackStore};
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -579,6 +581,7 @@ pub fn run_restore_snapshot(
         let idx_dir = tmp_dir.join("idx");
         let mut snap_clip: Option<VectorIndex> = None;
         let mut snap_video_clip: Option<VectorIndex> = None;
+        let mut snap_visual: Option<VectorIndex> = None;
         let mut snap_face_vec: Option<VectorIndex> = None;
         let mut snap_thumb_pack: Option<PackStore> = None;
         let mut snap_preview_pack: Option<PackStore> = None;
@@ -621,6 +624,9 @@ pub fn run_restore_snapshot(
                 }
                 if vdir.join("video_clip.lvec").exists() {
                     snap_video_clip = VectorIndex::open(vdir.join("video_clip.lvec")).ok();
+                }
+                if vdir.join("visual.lvec").exists() {
+                    snap_visual = VectorIndex::open(vdir.join("visual.lvec")).ok();
                 }
                 if vdir.join("face.lvec").exists() {
                     snap_face_vec = VectorIndex::open(vdir.join("face.lvec")).ok();
@@ -697,6 +703,12 @@ pub fn run_restore_snapshot(
             // Reconcile existing photo in `full` mode without re-downloading its intact original
             if let (Some(pid), true) = (*existing_id, *file_ok) {
                 if let Some(meta) = sp {
+                    if let Some(ref cid) = meta.cloud_asset_id {
+                        let _ = state.db.backfill_cloud_asset_id(pid, cid);
+                    }
+                    if let Some(ref qh) = meta.quick_hash {
+                        let _ = state.db.set_photo_quick_hash(pid, qh);
+                    }
                     restore_photo_associations(
                         state,
                         pid,
@@ -712,6 +724,7 @@ pub fn run_restore_snapshot(
                             pid,
                             snap_clip.as_ref(),
                             snap_video_clip.as_ref(),
+                            snap_visual.as_ref(),
                             snap_face_vec.as_ref(),
                             snap_thumb_pack.as_ref(),
                             snap_face_pack.as_ref(),
@@ -720,6 +733,9 @@ pub fn run_restore_snapshot(
                     }
                     let _ = SearchEngine::sync_photo_fulltext(&state.db, &state.fulltext, pid, false);
                 }
+                let _ = state
+                    .db
+                    .record_synced_object(target.id, &obj.blake3, &obj.orig_path, obj.file_size);
                 skipped += 1;
                 progress.done_files += 1;
                 progress.skipped_files = skipped;
@@ -779,17 +795,25 @@ pub fn run_restore_snapshot(
                 }
             }
 
-            // Brand-new local restore: store original and rebuild/copy metadata & optional indexes!
+            // Brand-new local restore: store original and rebuild/copy metadata & optional mirror indexes!
             let taken_at = sp.map(|m| m.taken_at).unwrap_or(obj.taken_at);
             let filename = sp
                 .map(|m| m.filename.clone())
                 .unwrap_or_else(|| obj.filename.clone());
             let file_size = fs::metadata(&staged).map(|m| m.len() as i64).unwrap_or(obj.file_size);
+            // Preserve cross-platform mobile sync fingerprints (`quick_hash` + `cloud_asset_id`) ALWAYS,
+            // even on photos-only restore, so iOS/Android phones keep zero-reupload incremental sync!
+            let quick_hash = sp
+                .and_then(|m| m.quick_hash.clone())
+                .filter(|s| !s.is_empty())
+                .or_else(|| hash_file_quick_sha256(&staged).ok());
+            let cloud_asset_id = sp.and_then(|m| m.cloud_asset_id.clone());
 
-            // Try reusing cached WebP thumb & preview from snapshot PackStore when `use_snap_indexes`,
-            // else process locally via single-decode pipeline!
+            // Try reusing cached WebP thumb, preview & 256d visual vector from snapshot PackStore/VectorIndex
+            // when `use_snap_indexes` -> ZERO image re-decoding needed (pure mirror-speed restore!)
             let mut thumb_loc: Option<PackLocation> = None;
             let mut preview_loc: Option<PackLocation> = None;
+            let mut snap_visual_vec: Option<Vec<f32>> = None;
             if use_snap_indexes {
                 if let (Some(meta), Some(ref stp)) = (sp, &snap_thumb_pack) {
                     if let (Some(pid), Some(off), Some(len)) =
@@ -816,6 +840,9 @@ pub fn run_restore_snapshot(
                             preview_loc = state.preview_pack.append(&bytes).ok();
                         }
                     }
+                }
+                if let (Some(meta), Some(ref sv)) = (sp, &snap_visual) {
+                    snap_visual_vec = sv.get_vector_f32(meta.id as u64);
                 }
             }
 
@@ -864,7 +891,8 @@ pub fn run_restore_snapshot(
             if loc_name.is_some() {
                 flags |= FLAG_GEO;
             }
-            let visual_emb = processed.as_ref().and_then(|p| p.visual_embedding.clone());
+            let visual_emb = snap_visual_vec
+                .or_else(|| processed.as_ref().and_then(|p| p.visual_embedding.clone()));
             if visual_emb.is_some() {
                 flags |= FLAG_VISUAL;
             }
@@ -946,6 +974,8 @@ pub fn run_restore_snapshot(
                     .and_then(|m| m.duration_ms)
                     .or_else(|| processed.as_ref().and_then(|p| p.duration_ms)),
                 index_flags: flags,
+                quick_hash,
+                cloud_asset_id,
             })?;
 
             if let Some(ref vis) = visual_emb {
@@ -969,6 +999,7 @@ pub fn run_restore_snapshot(
                         new_id,
                         snap_clip.as_ref(),
                         snap_video_clip.as_ref(),
+                        snap_visual.as_ref(),
                         snap_face_vec.as_ref(),
                         snap_thumb_pack.as_ref(),
                         snap_face_pack.as_ref(),
@@ -1013,6 +1044,13 @@ pub fn run_restore_snapshot(
                     );
                 }
             }
+        }
+
+        // Mirror-grade auxiliary state restoration in `full` mode:
+        // Restore search_history & non-hardware user preferences (throttle_mode) seamlessly
+        // without clobbering the restored machine's own hardware fingerprint PerfProfile!
+        if full_mode {
+            restore_mirror_auxiliary_state(state, &snap_conn);
         }
 
         let _ = state.thumb_pack.flush();
@@ -1240,17 +1278,39 @@ struct SnapPhotoMeta {
     duration_ms: Option<i64>,
     is_favorite: bool,
     index_flags: i64,
+    quick_hash: Option<String>,
+    cloud_asset_id: Option<String>,
+}
+
+fn snap_table_has_col(conn: &Connection, table: &str, col: &str) -> bool {
+    conn.prepare(&format!("PRAGMA table_info({table})"))
+        .ok()
+        .and_then(|mut s| {
+            let found = s
+                .query_map([], |r| r.get::<_, String>(1))
+                .ok()?
+                .flatten()
+                .any(|c| c.eq_ignore_ascii_case(col));
+            Some(found)
+        })
+        .unwrap_or(false)
 }
 
 fn load_snap_photos(conn: &Connection) -> Result<HashMap<String, SnapPhotoMeta>> {
-    let mut stmt = conn.prepare(
+    let has_qh = snap_table_has_col(conn, "photos", "quick_hash");
+    let has_cid = snap_table_has_col(conn, "photos", "cloud_asset_id");
+    let qh_expr = if has_qh { "quick_hash" } else { "NULL" };
+    let cid_expr = if has_cid { "cloud_asset_id" } else { "NULL" };
+    let sql = format!(
         "SELECT id, blake3, filename, mime_type, media_type, width, height, thumbhash,
                 thumb_pack_id, thumb_offset, thumb_len, preview_pack_id, preview_offset, preview_len,
                 taken_at, camera_make, camera_model, lens_model, focal_length, aperture,
                 shutter_speed, iso, gps_lat, gps_lon, country, admin1, city, location_name,
-                ocr_text, dominant_color, duration_ms, is_favorite, index_flags
-         FROM photos WHERE is_deleted = 0",
-    )?;
+                ocr_text, dominant_color, duration_ms, is_favorite, index_flags,
+                {qh_expr}, {cid_expr}
+         FROM photos WHERE is_deleted = 0"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let mut map = HashMap::new();
     let rows = stmt.query_map([], |r| {
         Ok(SnapPhotoMeta {
@@ -1287,6 +1347,8 @@ fn load_snap_photos(conn: &Connection) -> Result<HashMap<String, SnapPhotoMeta>>
             duration_ms: r.get(30)?,
             is_favorite: r.get::<_, i64>(31)? != 0,
             index_flags: r.get(32)?,
+            quick_hash: r.get(33)?,
+            cloud_asset_id: r.get(34)?,
         })
     })?;
     for r in rows {
@@ -1294,6 +1356,31 @@ fn load_snap_photos(conn: &Connection) -> Result<HashMap<String, SnapPhotoMeta>>
         map.insert(m.blake3.clone(), m);
     }
     Ok(map)
+}
+
+fn restore_mirror_auxiliary_state(state: &AppState, snap_conn: &Connection) {
+    if let Ok(mut stmt) = snap_conn.prepare("SELECT query, used_at, hits FROM search_history") {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        }) {
+            for r in rows.flatten() {
+                let _ = state.db.restore_search_history_entry(&r.0, r.1, r.2);
+            }
+        }
+    }
+    if let Ok(mut stmt) = snap_conn.prepare("SELECT key, value FROM kv_settings") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for (k, v) in rows.flatten() {
+                // Keep per-machine hardware perf_profile scoped cleanly to its own machine_id!
+                if k == "throttle_mode" {
+                    let _ = state.db.set_setting(&k, &v);
+                    state
+                        .pipeline
+                        .set_mode(crate::pipeline::worker::ThrottleMode::from_str_lossy(&v));
+                }
+            }
+        }
+    }
 }
 
 fn load_snap_photo_albums(conn: &Connection) -> Result<HashMap<i64, Vec<String>>> {
@@ -1368,11 +1455,20 @@ fn restore_photo_indexes_from_snap(
     local_photo_id: i64,
     snap_clip: Option<&VectorIndex>,
     snap_video_clip: Option<&VectorIndex>,
+    snap_visual: Option<&VectorIndex>,
     snap_face_vec: Option<&VectorIndex>,
     snap_thumb_pack: Option<&PackStore>,
     snap_face_pack: Option<&PackStore>,
     snap_person_map: &mut HashMap<i64, i64>,
 ) -> Result<()> {
+    // 0. 256-dim visual similarity vector (ensures burst/similar cleanup works identically after restore!)
+    if let Some(sv) = snap_visual {
+        if let Some(vec) = sv.get_vector_f32(meta.id as u64) {
+            let _ = state.visual_vectors.upsert(local_photo_id as u64, &vec);
+            let _ = state.db.set_photo_index_flag(local_photo_id, FLAG_VISUAL);
+        }
+    }
+
     // 1. OCR text
     if let Some(ref ocr) = meta.ocr_text {
         let _ = state.db.update_photo_ocr(local_photo_id, ocr);

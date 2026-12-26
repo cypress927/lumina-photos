@@ -117,6 +117,8 @@ pub struct NewPhotoInput {
     pub dominant_color: Option<String>,
     pub duration_ms: Option<i64>,
     pub index_flags: i64,
+    pub quick_hash: Option<String>,
+    pub cloud_asset_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,7 +191,22 @@ pub struct UploadSessionRecord {
     pub received_bytes: i64,
     pub album_id: Option<i64>,
     pub last_modified_ms: Option<i64>,
+    pub cloud_asset_id: Option<String>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncPhotoCandidate {
+    pub id: i64,
+    pub filename: String,
+    pub file_size: i64,
+    pub taken_at: i64,
+    pub width: i32,
+    pub height: i32,
+    pub duration_ms: Option<i64>,
+    pub media_type: String,
+    pub quick_hash: Option<String>,
+    pub cloud_asset_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -258,6 +275,7 @@ pub struct BackupRunRecord {
 
 #[derive(Debug, Clone)]
 pub struct BackupPhotoRow {
+    #[allow(dead_code)]
     pub id: i64,
     pub blake3: String,
     pub orig_path: String,
@@ -599,6 +617,33 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_backup_runs_time ON backup_runs (started_at DESC);
             "#,
         )?;
+
+        // Idempotent schema migrations for existing libraries (zero-downtime upgrade!)
+        Self::ensure_column(conn, "photos", "quick_hash", "TEXT")?;
+        Self::ensure_column(conn, "photos", "cloud_asset_id", "TEXT")?;
+        Self::ensure_column(conn, "upload_sessions", "cloud_asset_id", "TEXT")?;
+        conn.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_photos_quick_hash ON photos (quick_hash) WHERE quick_hash IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_photos_cloud_id ON photos (cloud_asset_id) WHERE cloud_asset_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_photos_sync_meta ON photos (is_deleted, file_size, taken_at);
+            "#,
+        )?;
+        Ok(())
+    }
+
+    fn ensure_column(conn: &Connection, table: &str, col: &str, col_def: &str) -> Result<()> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .flatten()
+            .any(|name| name.eq_ignore_ascii_case(col));
+        if !exists {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}"),
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -658,7 +703,8 @@ impl Database {
                 taken_at, taken_month, created_at,
                 camera_make, camera_model, lens_model, focal_length, aperture, shutter_speed, iso,
                 gps_lat, gps_lon, country, admin1, city, location_name,
-                dominant_color, duration_ms, index_flags
+                dominant_color, duration_ms, index_flags,
+                quick_hash, cloud_asset_id
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10,
@@ -667,7 +713,8 @@ impl Database {
                 ?17, ?18, ?19,
                 ?20, ?21, ?22, ?23, ?24, ?25, ?26,
                 ?27, ?28, ?29, ?30, ?31, ?32,
-                ?33, ?34, ?35
+                ?33, ?34, ?35,
+                ?36, ?37
             )"#,
             params![
                 input.blake3,
@@ -704,7 +751,9 @@ impl Database {
                 input.location_name,
                 input.dominant_color,
                 input.duration_ms,
-                input.index_flags
+                input.index_flags,
+                input.quick_hash,
+                input.cloud_asset_id
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1780,13 +1829,14 @@ impl Database {
         total_size: i64,
         album_id: Option<i64>,
         last_modified_ms: Option<i64>,
+        cloud_asset_id: Option<&str>,
     ) -> Result<()> {
         let now = Utc::now().timestamp_millis();
         let conn = self.writer.lock();
         conn.execute(
-            "INSERT INTO upload_sessions (id, filename, blake3, total_size, received_bytes, album_id, last_modified_ms, created_at)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)",
-            params![id, filename, blake3, total_size, album_id, last_modified_ms, now],
+            "INSERT INTO upload_sessions (id, filename, blake3, total_size, received_bytes, album_id, last_modified_ms, cloud_asset_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8)",
+            params![id, filename, blake3, total_size, album_id, last_modified_ms, cloud_asset_id, now],
         )?;
         Ok(())
     }
@@ -1795,7 +1845,7 @@ impl Database {
         let conn = self.read_conn();
         Ok(conn
             .query_row(
-                "SELECT id, filename, blake3, total_size, received_bytes, album_id, last_modified_ms, created_at
+                "SELECT id, filename, blake3, total_size, received_bytes, album_id, last_modified_ms, cloud_asset_id, created_at
                  FROM upload_sessions WHERE id = ?1",
                 params![id],
                 |r| {
@@ -1807,7 +1857,8 @@ impl Database {
                         received_bytes: r.get(4)?,
                         album_id: r.get(5)?,
                         last_modified_ms: r.get(6)?,
-                        created_at: r.get(7)?,
+                        cloud_asset_id: r.get(7)?,
+                        created_at: r.get(8)?,
                     })
                 },
             )
@@ -1825,7 +1876,7 @@ impl Database {
         let conn = self.read_conn();
         let row = if let Some(mtime) = last_modified_ms {
             conn.query_row(
-                "SELECT id, filename, blake3, total_size, received_bytes, album_id, last_modified_ms, created_at
+                "SELECT id, filename, blake3, total_size, received_bytes, album_id, last_modified_ms, cloud_asset_id, created_at
                  FROM upload_sessions
                  WHERE filename = ?1 AND total_size = ?2 AND last_modified_ms = ?3
                  ORDER BY received_bytes DESC, created_at DESC LIMIT 1",
@@ -1839,14 +1890,15 @@ impl Database {
                         received_bytes: r.get(4)?,
                         album_id: r.get(5)?,
                         last_modified_ms: r.get(6)?,
-                        created_at: r.get(7)?,
+                        cloud_asset_id: r.get(7)?,
+                        created_at: r.get(8)?,
                     })
                 },
             )
             .optional()?
         } else {
             conn.query_row(
-                "SELECT id, filename, blake3, total_size, received_bytes, album_id, last_modified_ms, created_at
+                "SELECT id, filename, blake3, total_size, received_bytes, album_id, last_modified_ms, cloud_asset_id, created_at
                  FROM upload_sessions
                  WHERE filename = ?1 AND total_size = ?2
                  ORDER BY received_bytes DESC, created_at DESC LIMIT 1",
@@ -1860,7 +1912,8 @@ impl Database {
                         received_bytes: r.get(4)?,
                         album_id: r.get(5)?,
                         last_modified_ms: r.get(6)?,
-                        created_at: r.get(7)?,
+                        cloud_asset_id: r.get(7)?,
+                        created_at: r.get(8)?,
                     })
                 },
             )
@@ -1872,7 +1925,7 @@ impl Database {
     pub fn list_upload_sessions(&self) -> Result<Vec<UploadSessionRecord>> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, filename, blake3, total_size, received_bytes, album_id, last_modified_ms, created_at
+            "SELECT id, filename, blake3, total_size, received_bytes, album_id, last_modified_ms, cloud_asset_id, created_at
              FROM upload_sessions ORDER BY created_at DESC LIMIT 200",
         )?;
         let rows = stmt
@@ -1885,7 +1938,8 @@ impl Database {
                     received_bytes: r.get(4)?,
                     album_id: r.get(5)?,
                     last_modified_ms: r.get(6)?,
-                    created_at: r.get(7)?,
+                    cloud_asset_id: r.get(7)?,
+                    created_at: r.get(8)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -2537,5 +2591,169 @@ impl Database {
             }
         }
         self.create_person(if trimmed.is_empty() { None } else { Some(trimmed) })
+    }
+
+    // ---- Cross-Platform Mobile/Web Zero-Retransmission Sync & Reconcile Helpers ----
+
+    pub fn find_photo_id_by_cloud_id(&self, cloud_id: &str) -> Result<Option<i64>> {
+        let conn = self.read_conn();
+        Ok(conn
+            .query_row(
+                "SELECT id FROM photos WHERE cloud_asset_id = ?1 AND is_deleted = 0 LIMIT 1",
+                params![cloud_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn find_photo_id_by_quick_hash(
+        &self,
+        quick_hash: &str,
+        file_size: Option<i64>,
+    ) -> Result<Option<i64>> {
+        let conn = self.read_conn();
+        if let Some(sz) = file_size.filter(|&s| s > 0) {
+            Ok(conn
+                .query_row(
+                    "SELECT id FROM photos WHERE quick_hash = ?1 AND file_size = ?2 AND is_deleted = 0 LIMIT 1",
+                    params![quick_hash, sz],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        } else {
+            Ok(conn
+                .query_row(
+                    "SELECT id FROM photos WHERE quick_hash = ?1 AND is_deleted = 0 LIMIT 1",
+                    params![quick_hash],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        }
+    }
+
+    pub fn find_sync_candidates_by_size(&self, file_size: i64) -> Result<Vec<SyncPhotoCandidate>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, filename, file_size, taken_at, width, height, duration_ms, media_type, quick_hash, cloud_asset_id
+             FROM photos WHERE is_deleted = 0 AND file_size = ?1 LIMIT 32",
+        )?;
+        let rows = stmt
+            .query_map(params![file_size], |r| {
+                Ok(SyncPhotoCandidate {
+                    id: r.get(0)?,
+                    filename: r.get(1)?,
+                    file_size: r.get(2)?,
+                    taken_at: r.get(3)?,
+                    width: r.get(4)?,
+                    height: r.get(5)?,
+                    duration_ms: r.get(6)?,
+                    media_type: r.get(7)?,
+                    quick_hash: r.get(8)?,
+                    cloud_asset_id: r.get(9)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn find_sync_candidates_by_taken_window(
+        &self,
+        taken_at_ms: i64,
+        window_ms: i64,
+    ) -> Result<Vec<SyncPhotoCandidate>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, filename, file_size, taken_at, width, height, duration_ms, media_type, quick_hash, cloud_asset_id
+             FROM photos WHERE is_deleted = 0 AND taken_at BETWEEN ?1 AND ?2 LIMIT 32",
+        )?;
+        let rows = stmt
+            .query_map(params![taken_at_ms - window_ms, taken_at_ms + window_ms], |r| {
+                Ok(SyncPhotoCandidate {
+                    id: r.get(0)?,
+                    filename: r.get(1)?,
+                    file_size: r.get(2)?,
+                    taken_at: r.get(3)?,
+                    width: r.get(4)?,
+                    height: r.get(5)?,
+                    duration_ms: r.get(6)?,
+                    media_type: r.get(7)?,
+                    quick_hash: r.get(8)?,
+                    cloud_asset_id: r.get(9)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn backfill_cloud_asset_id(&self, photo_id: i64, cloud_id: &str) -> Result<()> {
+        let trimmed = cloud_id.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let conn = self.writer.lock();
+        conn.execute(
+            "UPDATE photos SET cloud_asset_id = ?1 WHERE id = ?2 AND (cloud_asset_id IS NULL OR cloud_asset_id = '')",
+            params![trimmed, photo_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_photo_quick_hash(&self, photo_id: i64, quick_hash: &str) -> Result<()> {
+        let conn = self.writer.lock();
+        conn.execute(
+            "UPDATE photos SET quick_hash = ?1 WHERE id = ?2",
+            params![quick_hash, photo_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_photos_missing_quick_hash(&self, limit: usize) -> Result<Vec<(i64, String)>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, orig_path FROM photos WHERE is_deleted = 0 AND (quick_hash IS NULL OR quick_hash = '') LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_all_cloud_asset_ids(&self) -> Result<Vec<(String, i64)>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT cloud_asset_id, id FROM photos WHERE is_deleted = 0 AND cloud_asset_id IS NOT NULL AND cloud_asset_id != ''",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_sync_summary(&self) -> Result<(i64, Option<i64>, i64)> {
+        let conn = self.read_conn();
+        let row = conn.query_row(
+            "SELECT
+                COUNT(*),
+                MAX(taken_at),
+                COUNT(CASE WHEN cloud_asset_id IS NOT NULL AND cloud_asset_id != '' THEN 1 END)
+             FROM photos WHERE is_deleted = 0",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(row)
+    }
+
+    pub fn restore_search_history_entry(&self, query: &str, used_at: i64, hits: i64) -> Result<()> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(());
+        }
+        let conn = self.writer.lock();
+        conn.execute(
+            "INSERT INTO search_history (query, used_at, hits) VALUES (?1, ?2, ?3)
+             ON CONFLICT(query) DO UPDATE SET used_at = MAX(used_at, excluded.used_at), hits = MAX(hits, excluded.hits)",
+            params![q, used_at, hits],
+        )?;
+        Ok(())
     }
 }

@@ -4,7 +4,9 @@ use crate::state::AppState;
 use crate::storage::db::{
     NewPhotoInput, FLAG_EXIF, FLAG_FULLTEXT, FLAG_GEO, FLAG_THUMB, FLAG_VISUAL,
 };
-use crate::storage::files::{hash_file_blake3, store_original_from_temp, write_upload_chunk};
+use crate::storage::files::{
+    hash_file_blake3, hash_file_quick_sha256, store_original_from_temp, write_upload_chunk,
+};
 use axum::body::Bytes;
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::StatusCode;
@@ -39,9 +41,312 @@ pub async fn check_hashes(
 }
 
 #[derive(Deserialize)]
+pub struct ReconcileItem {
+    /// Device-local identifier (iOS PHAsset.localIdentifier / Android MediaStore._ID / Web key)
+    pub client_id: String,
+    /// Optional cross-device cloud identifier (e.g. iOS 15+ PHCloudIdentifier.stringValue)
+    pub cloud_id: Option<String>,
+    pub filename: Option<String>,
+    pub file_size: Option<i64>,
+    pub taken_at_ms: Option<i64>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub duration_ms: Option<i64>,
+    /// 64-hex SHA-256(file_size_le64 || head_64KB || tail_64KB)
+    pub quick_hash: Option<String>,
+    pub blake3: Option<String>,
+    /// Set true on iOS when the asset is an iCloud stub not downloaded locally (avoids triggering iCloud downloads!)
+    #[serde(default)]
+    pub is_cloud_stub: bool,
+}
+
+#[derive(Deserialize)]
+pub struct ReconcileReq {
+    pub items: Vec<ReconcileItem>,
+    /// Optional loose matching for transcoded/recompressed copies (same second + same dimensions)
+    #[serde(default)]
+    pub loose_transcode_match: bool,
+}
+
+#[derive(Serialize)]
+pub struct ReconcileDecision {
+    pub client_id: String,
+    /// "skip" | "need_quick_hash" | "upload"
+    pub action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub photo_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_by: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+pub struct ReconcileSummary {
+    pub skip: usize,
+    pub need_quick_hash: usize,
+    pub upload: usize,
+}
+
+#[derive(Serialize)]
+pub struct ReconcileResp {
+    pub results: Vec<ReconcileDecision>,
+    pub summary: ReconcileSummary,
+    pub latest_taken_at_ms: Option<i64>,
+    pub total_library_photos: i64,
+}
+
+/// Cross-platform zero-retransmission sync reconciliation endpoint for iOS, Android, Desktop, and Web.
+/// Supports up to 2,000 items per batch with 3-tier matching:
+///   1. Exact `blake3` or `cloud_id` (iOS PHCloudIdentifier)
+///   2. Fast 128 KiB `quick_hash` (survives Android rename/move/reinstall/cross-OS migration!)
+///   3. Zero-disk-read metadata matching (protects iOS iCloud stubs from unnecessary downloads!)
+pub async fn reconcile_sync(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ReconcileReq>,
+) -> Result<Json<ReconcileResp>, (StatusCode, String)> {
+    if req.items.len() > 2000 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "单批最多对账 2000 项，请分批调用".into(),
+        ));
+    }
+
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || -> anyhow::Result<ReconcileResp> {
+        let mut results = Vec::with_capacity(req.items.len());
+        let mut skip_cnt = 0usize;
+        let mut need_qh_cnt = 0usize;
+        let mut upload_cnt = 0usize;
+
+        for item in &req.items {
+            let cloud_opt = item
+                .cloud_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            // Tier 1a: Exact BLAKE3
+            if let Some(b3) = item.blake3.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(pid) = st.db.find_photo_id_by_blake3(b3)? {
+                    if let Some(cid) = cloud_opt {
+                        let _ = st.db.backfill_cloud_asset_id(pid, cid);
+                    }
+                    skip_cnt += 1;
+                    results.push(ReconcileDecision {
+                        client_id: item.client_id.clone(),
+                        action: "skip",
+                        photo_id: Some(pid),
+                        match_by: Some("blake3"),
+                    });
+                    continue;
+                }
+            }
+
+            // Tier 1b: Cross-device Cloud Asset ID (iOS 15+ PHCloudIdentifier)
+            if let Some(cid) = cloud_opt {
+                if let Some(pid) = st.db.find_photo_id_by_cloud_id(cid)? {
+                    skip_cnt += 1;
+                    results.push(ReconcileDecision {
+                        client_id: item.client_id.clone(),
+                        action: "skip",
+                        photo_id: Some(pid),
+                        match_by: Some("cloud_id"),
+                    });
+                    continue;
+                }
+            }
+
+            // Tier 2: Fast 128 KiB SHA-256 `quick_hash` (survives rename, folder move, mtime change, uninstall/reinstall!)
+            let qh_opt = item
+                .quick_hash
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(qh) = qh_opt {
+                if let Some(pid) = st.db.find_photo_id_by_quick_hash(qh, item.file_size)? {
+                    if let Some(cid) = cloud_opt {
+                        let _ = st.db.backfill_cloud_asset_id(pid, cid);
+                    }
+                    skip_cnt += 1;
+                    results.push(ReconcileDecision {
+                        client_id: item.client_id.clone(),
+                        action: "skip",
+                        photo_id: Some(pid),
+                        match_by: Some("quick_hash"),
+                    });
+                    continue;
+                }
+            }
+
+            // Tier 3: Zero-disk-read metadata reconciliation (critical for iOS iCloud stubs & fast Android initial scan)
+            let mut matched_pid: Option<(i64, &'static str)> = None;
+            let mut ambiguous_need_qh = false;
+            let fname_low = item
+                .filename
+                .as_deref()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty());
+
+            if let Some(sz) = item.file_size.filter(|&s| s > 0) {
+                let cands = st.db.find_sync_candidates_by_size(sz)?;
+                if !cands.is_empty() {
+                    let exact_meta: Vec<_> = cands
+                        .iter()
+                        .filter(|c| {
+                            let name_ok = fname_low
+                                .as_deref()
+                                .map(|fn_| c.filename.to_lowercase() == fn_)
+                                .unwrap_or(false);
+                            let time_ok = item
+                                .taken_at_ms
+                                .map(|t| (c.taken_at - t).abs() <= 2000)
+                                .unwrap_or(false);
+                            let dim_ok = match (item.width, item.height) {
+                                (Some(w), Some(h)) if w > 0 && h > 0 => {
+                                    (c.width == w && c.height == h)
+                                        || (c.width == h && c.height == w)
+                                }
+                                _ => false,
+                            };
+                            (name_ok && time_ok) || (name_ok && dim_ok) || (time_ok && dim_ok)
+                        })
+                        .collect();
+
+                    if exact_meta.len() == 1 {
+                        let hit = exact_meta[0];
+                        // If client didn't send quick_hash yet:
+                        // - iCloud stub or strong 3-field match -> trust immediately as SKIP (zero iCloud download!)
+                        // - If client already sent quick_hash and it did NOT match above, don't falsely skip!
+                        if qh_opt.is_none() {
+                            matched_pid = Some((hit.id, "meta_exact"));
+                        }
+                    } else if qh_opt.is_none() && !item.is_cloud_stub {
+                        // Same exact file_size exists in DB (e.g. Android migration renamed the file or altered mtime):
+                        // Ask client to compute 128 KiB `quick_hash` (~0.2ms) instead of uploading full file!
+                        ambiguous_need_qh = true;
+                    }
+                }
+            }
+
+            // Optional loose transcode match (e.g. iOS HEIC->JPEG or cloud-compressed copy shot at the exact same second & dimensions)
+            if matched_pid.is_none() && !ambiguous_need_qh {
+                if let Some(taken) = item.taken_at_ms.filter(|&t| t > 0) {
+                    let cands = st.db.find_sync_candidates_by_taken_window(taken, 2000)?;
+                    for c in &cands {
+                        let name_ok = fname_low
+                            .as_deref()
+                            .map(|fn_| c.filename.to_lowercase() == fn_)
+                            .unwrap_or(false);
+                        let dim_ok = match (item.width, item.height) {
+                            (Some(w), Some(h)) if w > 0 && h > 0 => {
+                                (c.width == w && c.height == h) || (c.width == h && c.height == w)
+                            }
+                            _ => false,
+                        };
+                        let dur_ok = match (item.duration_ms, c.duration_ms) {
+                            (Some(d1), Some(d2)) => (d1 - d2).abs() <= 500,
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        // Even when iCloud stub has no fileSize available yet, exact filename + same second + same dims matches!
+                        if item.is_cloud_stub && item.file_size.unwrap_or(0) == 0 && name_ok && dim_ok && dur_ok {
+                            matched_pid = Some((c.id, "meta_exact"));
+                            break;
+                        }
+                        if req.loose_transcode_match && dim_ok && dur_ok {
+                            matched_pid = Some((c.id, "meta_transcode"));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some((pid, by)) = matched_pid {
+                if let Some(cid) = cloud_opt {
+                    let _ = st.db.backfill_cloud_asset_id(pid, cid);
+                }
+                skip_cnt += 1;
+                results.push(ReconcileDecision {
+                    client_id: item.client_id.clone(),
+                    action: "skip",
+                    photo_id: Some(pid),
+                    match_by: Some(by),
+                });
+            } else if ambiguous_need_qh {
+                need_qh_cnt += 1;
+                results.push(ReconcileDecision {
+                    client_id: item.client_id.clone(),
+                    action: "need_quick_hash",
+                    photo_id: None,
+                    match_by: None,
+                });
+            } else {
+                upload_cnt += 1;
+                results.push(ReconcileDecision {
+                    client_id: item.client_id.clone(),
+                    action: "upload",
+                    photo_id: None,
+                    match_by: None,
+                });
+            }
+        }
+
+        let (total_library_photos, latest_taken_at_ms, _) = st.db.get_sync_summary()?;
+        Ok(ReconcileResp {
+            results,
+            summary: ReconcileSummary {
+                skip: skip_cnt,
+                need_quick_hash: need_qh_cnt,
+                upload: upload_cnt,
+            },
+            latest_taken_at_ms,
+            total_library_photos,
+        })
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(resp))
+}
+
+/// Lightweight sync state summary for mobile clients (latest taken_at cursor & counts).
+pub async fn get_sync_state(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (total_photos, latest_taken_at_ms, cloud_ids_count) = state
+        .db
+        .get_sync_summary()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "total_photos": total_photos,
+        "latest_taken_at_ms": latest_taken_at_ms,
+        "cloud_ids_count": cloud_ids_count,
+        "quick_hash_spec": "sha256(u64_le(file_size) || head_min_64KiB || tail_min_64KiB_remaining)"
+    })))
+}
+
+/// Export all known `cloud_asset_id -> photo_id` mappings (gzipped automatically by Tower CompressionLayer)
+/// so a brand-new iPhone with the same Apple ID can diff 100k PHCloudIdentifiers locally in milliseconds!
+pub async fn list_sync_cloud_ids(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let pairs = state
+        .db
+        .list_all_cloud_asset_ids()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let map: HashMap<String, i64> = pairs.into_iter().collect();
+    Ok(Json(serde_json::json!({
+        "count": map.len(),
+        "cloud_ids": map
+    })))
+}
+
+#[derive(Deserialize)]
 pub struct InitUploadReq {
     pub filename: String,
     pub blake3: Option<String>,
+    pub quick_hash: Option<String>,
+    pub cloud_asset_id: Option<String>,
     pub total_size: i64,
     pub album_name: Option<String>,
     pub album_id: Option<i64>,
@@ -74,6 +379,27 @@ pub async fn init_session(
 
     if let Some(ref hash) = req.blake3 {
         if let Ok(Some(existing_id)) = state.db.find_photo_id_by_blake3(hash) {
+            if let Some(ref cid) = req.cloud_asset_id {
+                let _ = state.db.backfill_cloud_asset_id(existing_id, cid);
+            }
+            if let Some(aid) = resolved_album_id {
+                let _ = state.db.add_photos_to_album(aid, &[existing_id]);
+            }
+            return Ok(Json(InitUploadResp {
+                upload_id: None,
+                duplicate: true,
+                resumed: false,
+                received_bytes: req.total_size,
+                photo_id: Some(existing_id),
+            }));
+        }
+    }
+
+    if let Some(ref qh) = req.quick_hash {
+        if let Ok(Some(existing_id)) = state.db.find_photo_id_by_quick_hash(qh, Some(req.total_size)) {
+            if let Some(ref cid) = req.cloud_asset_id {
+                let _ = state.db.backfill_cloud_asset_id(existing_id, cid);
+            }
             if let Some(aid) = resolved_album_id {
                 let _ = state.db.add_photos_to_album(aid, &[existing_id]);
             }
@@ -118,6 +444,7 @@ pub async fn init_session(
             req.total_size,
             resolved_album_id,
             req.last_modified_ms,
+            req.cloud_asset_id.as_deref(),
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -286,8 +613,9 @@ pub async fn complete_session(
     let filename = session.filename;
     let album_id = session.album_id;
     let last_modified_ms = session.last_modified_ms;
+    let cloud_asset_id = session.cloud_asset_id;
     let resp = tokio::task::spawn_blocking(move || {
-        ingest_staged_file(&st, staging, filename, album_id, last_modified_ms)
+        ingest_staged_file(&st, staging, filename, album_id, last_modified_ms, cloud_asset_id)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -297,7 +625,7 @@ pub async fn complete_session(
     Ok(Json(resp))
 }
 
-/// Convenient single-request multipart upload (`file`, optional `album_name`, `album_id`, `last_modified_ms`).
+/// Convenient single-request multipart upload (`file`, optional `album_name`, `album_id`, `last_modified_ms`, `cloud_asset_id`).
 pub async fn direct_upload(
     State(state): State<Arc<AppState>>,
     mut multipart: Multipart,
@@ -306,6 +634,7 @@ pub async fn direct_upload(
     let mut album_name: Option<String> = None;
     let mut album_id: Option<i64> = None;
     let mut last_modified_ms: Option<i64> = None;
+    let mut cloud_asset_id: Option<String> = None;
     let temp_id = Uuid::new_v4().to_string();
     let staging = state.cfg.uploads_dir.join(format!("direct_{temp_id}.part"));
     let mut got_file = false;
@@ -347,6 +676,13 @@ pub async fn direct_upload(
                     last_modified_ms = t.trim().parse().ok();
                 }
             }
+            "cloud_asset_id" | "cloud_id" => {
+                if let Ok(t) = field.text().await {
+                    if !t.trim().is_empty() {
+                        cloud_asset_id = Some(t.trim().to_string());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -360,7 +696,7 @@ pub async fn direct_upload(
 
     let st = Arc::clone(&state);
     let resp = tokio::task::spawn_blocking(move || {
-        ingest_staged_file(&st, staging, filename, resolved_album, last_modified_ms)
+        ingest_staged_file(&st, staging, filename, resolved_album, last_modified_ms, cloud_asset_id)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -398,12 +734,20 @@ pub fn ingest_staged_file(
     filename: String,
     album_id: Option<i64>,
     last_modified_ms: Option<i64>,
+    cloud_asset_id: Option<String>,
 ) -> anyhow::Result<UploadCompleteResp> {
     let file_size = std::fs::metadata(&staging)?.len() as i64;
     let blake3_hex = hash_file_blake3(&staging)?;
+    let quick_hash = hash_file_quick_sha256(&staging).ok();
 
     if let Some(existing_id) = state.db.find_photo_id_by_blake3(&blake3_hex)? {
         let _ = std::fs::remove_file(&staging);
+        if let Some(ref cid) = cloud_asset_id {
+            let _ = state.db.backfill_cloud_asset_id(existing_id, cid);
+        }
+        if let Some(ref qh) = quick_hash {
+            let _ = state.db.set_photo_quick_hash(existing_id, qh);
+        }
         if let Some(aid) = album_id {
             let _ = state.db.add_photos_to_album(aid, &[existing_id]);
             let _ = SearchEngine::sync_photo_fulltext(&state.db, &state.fulltext, existing_id, true);
@@ -498,6 +842,8 @@ pub fn ingest_staged_file(
         dominant_color: processed.dominant_color,
         duration_ms: processed.duration_ms,
         index_flags: flags,
+        quick_hash,
+        cloud_asset_id,
     })?;
 
     if let Some(ref vis) = processed.visual_embedding {

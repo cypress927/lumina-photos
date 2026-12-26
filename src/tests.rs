@@ -9,6 +9,7 @@ use crate::search::vector::VectorIndex;
 use crate::state::{is_loopback_host, is_usable_lan_v4};
 use std::net::Ipv4Addr;
 use crate::storage::db::{BackupTargetInput, Database, NewPhotoInput};
+use crate::storage::files::{hash_file_quick_sha256, Sha256};
 use crate::storage::pack::PackStore;
 use image::{DynamicImage, Rgb, RgbImage};
 use roaring::RoaringBitmap;
@@ -212,6 +213,8 @@ fn test_visual_embedding_similarity_and_sqlite_buckets() {
             dominant_color: Some("#334455".into()),
             duration_ms: None,
             index_flags: 1,
+            quick_hash: None,
+            cloud_asset_id: None,
         })
         .unwrap();
     assert_eq!(db.find_photo_id_by_blake3("abc123").unwrap(), Some(id));
@@ -333,6 +336,33 @@ fn test_backup_vacuum_into_targets_and_scheduler() {
     let mut recent = target.clone();
     recent.last_backup_at = Some(now_ms - 1_000_000);
     assert!(!is_target_due(&recent, now_ms, 3));
+
+    // Verify FIPS 180-4 SHA-256 test vectors + cross-platform 128 KiB `quick_hash`
+    let mut h_empty = Sha256::new();
+    assert_eq!(
+        h_empty.finalize_hex(),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    let mut h_abc = Sha256::new();
+    h_abc.update(b"abc");
+    assert_eq!(
+        h_abc.finalize_hex(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    // File > 128 KiB: quick_hash reads strictly head 64 KiB + tail 64 KiB + little-endian u64 size
+    let big_path = dir.join("sample_200k.bin");
+    let mut data = vec![0x11u8; 200_000];
+    data[0] = 0xAA;
+    data[199_999] = 0xBB;
+    std::fs::write(&big_path, &data).unwrap();
+    let qh1 = hash_file_quick_sha256(&big_path).unwrap();
+    assert_eq!(qh1.len(), 64);
+    // Changing tail byte changes quick_hash
+    data[199_999] = 0xCC;
+    std::fs::write(&big_path, &data).unwrap();
+    let qh2 = hash_file_quick_sha256(&big_path).unwrap();
+    assert_ne!(qh1, qh2);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
